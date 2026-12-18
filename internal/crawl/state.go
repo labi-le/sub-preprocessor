@@ -30,11 +30,9 @@ type managedState struct {
 	NotLiveCycles int       `json:"not_live_cycles,omitempty"`
 }
 
-// state is the crawler's persistent memory across cycles: which channels proved
-// productive (they become depth-0 seeds until they go stale past the TTL), how
-// long each managed source has been failing to serve nodes, which bulk-prune
-// proposal a cycle already made and was refused, and the GitHub phase's own
-// memories (Repos, GitHub, Probation below).
+// state is the crawler's persistent memory across cycles: productive channels,
+// per-source liveness streaks, the refused bulk-prune proposal, GitHub phase
+// memories (Repos, GitHub), and withdrawal history for managed sources.
 type state struct {
 	Productive map[string]channelState `json:"productive"`
 	// Managed is keyed by managed source URL and bounded by the corpus, not by
@@ -71,13 +69,10 @@ type state struct {
 	// exhaustive pass, and a search cursor is the only part of a discovery pass
 	// that is worth resuming.
 	GitHub ghCursor `json:"github,omitzero"`
-	// Probation is the GitHub phase's withdrawal memory, keyed by source NAME —
-	// the name the service's outcome metric reports (its source= label), not
-	// the URL: how many consecutive service cycles the source has been observed
-	// with no probe survivor. githubWithdrawals folds each reading in and
-	// condemns a source once Barren reaches the configured window, and forgets
-	// the record with the source, so the map holds at most one record per
-	// gh-managed entry private.yaml currently carries.
+	// Probation is the withdrawal memory for managed sources, keyed by source
+	// NAME — the service outcome metric's source= label — counting consecutive
+	// published cycles with zero published nodes. sourceWithdrawals folds each
+	// reading and forgets records whose source leaves the file.
 	Probation map[string]probationState `json:"probation,omitempty"`
 	// loadFailed marks state that stands in for a file loadState could not
 	// read or parse. saveState refuses to write it: the real file may hold
@@ -240,15 +235,11 @@ func (s *state) pruneGitHubRepos(cutoff time.Time) {
 	}
 }
 
-// probationState is one GitHub-minted source's service-outcome history: Barren
-// counts the consecutive PUBLISHED service cycles in which the source had no
-// probe survivor, Published is the publish timestamp of the last fold,
-// FirstSeen is when the record was opened and LastLive when the source last
-// had a survivor. Published is what makes a fold an observation: the
-// per-source rows only change when the service publishes a list, so a fold
-// acts only when that timestamp has moved. Six crawler reads of one snapshot
-// count once, and so do six failed service cycles, which bump the attempt
-// counter while leaving the rows frozen.
+// probationState is one managed source's service-outcome history: Barren
+// counts consecutive published service cycles with zero published nodes,
+// Published is the clock of the last fold, FirstSeen anchors the record,
+// LastLive stamps the last cycle with useful nodes. The clock guard keeps
+// re-reads of one service snapshot and failed cycles from advancing Barren.
 type probationState struct {
 	Barren    int       `json:"barren"`
 	Published uint64    `json:"published,omitempty"`
@@ -256,15 +247,10 @@ type probationState struct {
 	LastLive  time.Time `json:"last_live,omitzero"`
 }
 
-// foldOutcome folds one service reading for one source and returns its barren
-// count. A survivor resets the streak to 0 and stamps LastLive; a
-// survivor-free PUBLISHED cycle advances it; a reading whose publish timestamp
-// has not moved past the record's does nothing at all, which is what keeps a
-// re-read of one snapshot — or a run of failed service cycles, whose rows do
-// not change — from counting as observations. A source first seen here is
-// anchored with FirstSeen, but only on an advancing reading: a service that
-// has published nothing yet (published == 0) proves nothing to build on.
-func (s *state) foldOutcome(name string, survivors int, published uint64, now time.Time) (barren int) {
+// foldOutcome grows the barren streak when a published reading carries zero
+// published nodes and resets it when the source has useful nodes. A clock that
+// has not advanced is a re-read of the same snapshot, not a new observation.
+func (s *state) foldOutcome(name string, publishedNodes int, published uint64, now time.Time) (barren int) {
 	e, ok := s.Probation[name]
 	if !ok {
 		if published == 0 {
@@ -275,7 +261,7 @@ func (s *state) foldOutcome(name string, survivors int, published uint64, now ti
 		return e.Barren
 	}
 	e.Published = published
-	if survivors > 0 {
+	if publishedNodes > 0 {
 		e.Barren = 0
 		e.LastLive = now
 	} else {
@@ -289,31 +275,26 @@ func (s *state) foldOutcome(name string, survivors int, published uint64, now ti
 	return e.Barren
 }
 
-// dueVerdict is one source the probation window has run out for: the barren
-// streak it reached and the valid-node count that reading reported, both only
-// for the log line the withdrawal writes.
+// dueVerdict carries the streak and valid-node count for the withdrawal log.
 type dueVerdict struct {
 	name   string
 	barren int
 	valid  int
 }
 
-// foldReading folds one service reading over names and returns those the
-// window condemns, longest-barren first (ties by name, so a capped cycle picks
-// the same set every time). A source the reading does not mention is missing
-// evidence and folds nothing; a record whose clock the reading did not advance
-// is not condemned either, even when it already sits at the window — that is
-// the case the withdrawal cap creates, and executing it on a stale reading
-// would withdraw a tranche per crawler cycle rather than per publish.
-func (s *state) foldReading(names []string, reading outcomeReading, window int, now time.Time) []dueVerdict {
+// foldReading folds one service reading over names and returns those at the
+// probation window, longest-barren first. A source absent from the reading or
+// missing its published row is missing evidence, never a zero; a stale clock
+// advances nothing and condemns nothing.
+func (s *state) foldReading(managed map[string]string, reading outcomeReading, window int, now time.Time) []dueVerdict {
 	var due []dueVerdict
-	for _, name := range names {
+	for name := range managed {
 		outcome, seen := reading.Sources[name]
-		if !seen {
+		if !seen || outcome.Published < 0 {
 			continue
 		}
 		prev, had := s.Probation[name]
-		barren := s.foldOutcome(name, outcome.Survivors, reading.Published, now)
+		barren := s.foldOutcome(name, outcome.Published, reading.Published, now)
 		if had && reading.Published <= prev.Published {
 			continue
 		}
@@ -331,7 +312,7 @@ func (s *state) foldReading(names []string, reading outcomeReading, window int, 
 }
 
 // forgetProbation drops the records of the named sources. A source withdrawn
-// by githubWithdrawals leaves private.yaml in the same cycle, and its record
+// by sourceWithdrawals leaves private.yaml in the same cycle, and its record
 // must not survive the source: a rediscovery after the dead stamp expires
 // would otherwise re-enter probation carrying the old streak.
 func (s *state) forgetProbation(names ...string) {
@@ -351,7 +332,7 @@ func (s *state) forgetProbation(names ...string) {
 // A record keyed by a name the file cannot mint again is residue nothing else
 // clears: a source that was withdrawn, retired or renamed would keep its
 // streak alive in the state file until a hand edit.
-func (s *state) pruneProbation(known map[string]struct{}) {
+func (s *state) pruneProbation(known map[string]string) {
 	changed := false
 	for name := range s.Probation {
 		if _, ok := known[name]; !ok {

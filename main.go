@@ -68,17 +68,13 @@ const (
 	// Rebuilding it fetches the whole corpus once, so a shorter TTL buys
 	// accuracy with a few hundred requests.
 	defaultGitHubCensusTTL = 6 * time.Hour
-	// defaultGitHubOutcomesURL is the service's own metrics endpoint, where
-	// the crawler reads the per-source probe outcome (stable_source_tested_
-	// nodes) that probation folds; the compose service name resolves inside
-	// the network the crawler shares with the preprocessor.
-	defaultGitHubOutcomesURL = "http://sub-preprocessor:9090/metrics"
-	// defaultGitHubProbation mirrors the six-cycle retirement rule: that many
-	// consecutive survivor-free SERVICE cycles — distinct readings of
-	// stable_cycles_total, not crawler cycles — condemn a GitHub-minted
-	// source. Six readings of one service snapshot count once, so the crawler
-	// can never condemn on a snapshot it already folded.
-	defaultGitHubProbation = 6
+	// defaultCrawlOutcomesURL is the service metrics endpoint that source
+	// probation reads; the compose name resolves on the shared network.
+	defaultCrawlOutcomesURL = "http://sub-preprocessor:9090/metrics"
+	// defaultCrawlProbation is the number of published service cycles with
+	// zero published nodes that condemn a managed source. One snapshot counts
+	// once because the fold keys on the publish timestamp.
+	defaultCrawlProbation = 6
 )
 
 func main() {
@@ -119,6 +115,8 @@ func runCrawl() {
 		CuratedPaths:  splitList(getenv("CRAWL_CURATED", "/config/sources.yaml,/config/config.yaml")),
 		Pages:         atoiDefault(getenv("CRAWL_PAGES", ""), defaultCrawlPages),
 		Prune:         boolDefault(getenv("CRAWL_PRUNE", ""), true),
+		OutcomesURL:   getenv("CRAWL_OUTCOMES", defaultCrawlOutcomesURL),
+		Probation:     intDefault(getenv("CRAWL_PROBATION", ""), defaultCrawlProbation),
 		MaxDepth:      intDefault(getenv("CRAWL_DEPTH", ""), defaultCrawlDepth),
 		MaxChannels:   intDefault(getenv("CRAWL_MAX_CHANNELS", ""), 0),
 		StatePath:     getenv("CRAWL_STATE", "/config/.crawler-state.json"),
@@ -182,8 +180,6 @@ func githubOptions() crawl.GitHubOptions {
 		CensusPath:    getenv("GITHUB_CENSUS", "/config/.crawler-census.bin"),
 		CensusTTL:     durationDefault(getenv("GITHUB_CENSUS_TTL", ""), defaultGitHubCensusTTL),
 		MaxSources:    intDefault(getenv("GITHUB_MAX_SOURCES", ""), defaultGitHubMaxSources),
-		OutcomesURL:   getenv("GITHUB_OUTCOMES", defaultGitHubOutcomesURL),
-		Probation:     intDefault(getenv("GITHUB_PROBATION", ""), defaultGitHubProbation),
 		Concurrency:   intDefault(getenv("GITHUB_CONCURRENCY", ""), defaultGitHubConcurrency),
 		MaxRepos:      intDefault(getenv("GITHUB_MAX_REPOS", ""), defaultGitHubMaxRepos),
 		FilesPerRepo:  intDefault(getenv("GITHUB_FILES_PER_REPO", ""), defaultGitHubFilesPerRepo),

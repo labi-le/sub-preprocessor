@@ -3219,7 +3219,7 @@
     {
       "id": 33,
       "type": "timeseries",
-      "title": "GitHub withdrawals",
+      "title": "Source withdrawals",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -3258,11 +3258,11 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "increase(stable_crawl_github_withdrawn_total{job=\"$job\"}[1h])",
+          "expr": "increase(stable_crawl_sources_withdrawn_total{job=\"$job\"}[1h])",
           "legendFormat": "withdrawn/h"
         }
       ],
-      "description": "GitHub-minted sources probation withdrew per hour: dropped from private.yaml and dead-stamped after GITHUB_PROBATION consecutive survivor-free service cycles. A rise means sources minted on novelty that the probe never validated are leaving the corpus; a rise to the size of the intake means the phase is paying nothing."
+      "description": "Managed sources probation withdrew per hour: dropped from private.yaml and dead-stamped after CRAWL_PROBATION consecutive published service cycles with zero published nodes. A rise means sources that yield no node surviving the probe and every through-node filter are leaving the corpus."
     }
   ]
 }

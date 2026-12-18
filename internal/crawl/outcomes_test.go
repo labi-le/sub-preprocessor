@@ -68,7 +68,10 @@ stable_source_tested_nodes{feed="flat447",owner="curated",source="flat447"} 1.23
 stable_source_tested_nodes{feed="esc\"aped,feed",owner="curated",source="with-escaping-1"} 3
 # HELP stable_source_published_nodes Nodes each source contributed that survived every through-node filter.
 # TYPE stable_source_published_nodes gauge
-stable_source_published_nodes{feed="genliberty",owner="crawler",source="genliberty-3631"} 96
+stable_source_published_nodes{feed="genliberty",owner="crawler",source="genliberty-3631"} 201
+stable_source_published_nodes{feed="96c4d7c7a7",owner="crawler",source="96c4d7c7a7"} 1
+stable_source_published_nodes{feed="flat447",owner="curated",source="flat447"} 1234567
+stable_source_published_nodes{feed="esc\"aped,feed",owner="curated",source="with-escaping-1"} 3
 # HELP stable_last_success_timestamp_seconds Unix time of the last published cycle.
 # TYPE stable_last_success_timestamp_seconds gauge
 stable_last_success_timestamp_seconds 1.755474123e+09
@@ -86,10 +89,10 @@ func TestFetchOutcomesReadsTheExposition(t *testing.T) {
 	want := outcomeReading{
 		Published: 1755474123,
 		Sources: map[string]sourceOutcome{
-			"genliberty-3631": {Survivors: 201, Valid: 388},
-			"96c4d7c7a7":      {Survivors: 1, Valid: 1},
-			"flat447":         {Survivors: 1234567, Valid: 8000},
-			"with-escaping-1": {Survivors: 3, Valid: 4},
+			"genliberty-3631": {Published: 201, Valid: 388},
+			"96c4d7c7a7":      {Published: 1, Valid: 1},
+			"flat447":         {Published: 1234567, Valid: 8000},
+			"with-escaping-1": {Published: 3, Valid: 4},
 		},
 	}
 	if !reflect.DeepEqual(reading, want) {
@@ -100,8 +103,7 @@ func TestFetchOutcomesReadsTheExposition(t *testing.T) {
 func TestFetchOutcomesKeepsDashedMintedName(t *testing.T) {
 	t.Parallel()
 
-	body := `# TYPE stable_source_tested_nodes gauge
-stable_source_tested_nodes{feed="gh-morpheusadam-v2ray-config-2",owner="crawler",source="gh-morpheusadam-v2ray-config-2"} 5
+	body := `stable_source_published_nodes{feed="gh-morpheusadam-v2ray-config-2",owner="crawler",source="gh-morpheusadam-v2ray-config-2"} 5
 stable_source_valid_nodes{feed="gh-morpheusadam-v2ray-config-2",owner="crawler",source="gh-morpheusadam-v2ray-config-2"} 2
 `
 	reading, err := outcomeFixture(t, body, http.StatusOK)
@@ -110,7 +112,7 @@ stable_source_valid_nodes{feed="gh-morpheusadam-v2ray-config-2",owner="crawler",
 	}
 	want := outcomeReading{
 		Sources: map[string]sourceOutcome{
-			"gh-morpheusadam-v2ray-config-2": {Survivors: 5, Valid: 2},
+			"gh-morpheusadam-v2ray-config-2": {Published: 5, Valid: 2},
 		},
 	}
 	if !reflect.DeepEqual(reading, want) {
@@ -125,9 +127,9 @@ stable_source_valid_nodes{feed="gh-morpheusadam-v2ray-config-2",owner="crawler",
 func TestFetchOutcomesFindsSourceByLabelName(t *testing.T) {
 	t.Parallel()
 
-	body := `stable_source_tested_nodes{source="first",owner="curated",feed="chan-a"} 11
+	body := `stable_source_published_nodes{source="first",owner="curated",feed="chan-a"} 11
 stable_source_valid_nodes{feed="chan-b",source="second",owner="curated"} 22
-stable_source_tested_nodes{owner="crawler",feed="chan-c",source="third"} 33
+stable_source_published_nodes{owner="crawler",feed="chan-c",source="third"} 33
 `
 	reading, err := outcomeFixture(t, body, http.StatusOK)
 	if err != nil {
@@ -135,9 +137,9 @@ stable_source_tested_nodes{owner="crawler",feed="chan-c",source="third"} 33
 	}
 	want := outcomeReading{
 		Sources: map[string]sourceOutcome{
-			"first":  {Survivors: 11, Valid: 0},
-			"second": {Survivors: 0, Valid: 22},
-			"third":  {Survivors: 33, Valid: 0},
+			"first":  {Published: 11},
+			"second": {Published: -1, Valid: 22},
+			"third":  {Published: 33},
 		},
 	}
 	if !reflect.DeepEqual(reading, want) {
@@ -151,17 +153,17 @@ stable_source_tested_nodes{owner="crawler",feed="chan-c",source="third"} 33
 func TestFetchOutcomesSkipsMalformedLines(t *testing.T) {
 	t.Parallel()
 
-	body := `stable_source_tested_nodes{feed="a",owner="curated",source="good-1"} 7
-stable_source_tested_nodes{feed="a",owner="curated",source="unclosed" 3
-stable_source_tested_nodes{feed="a"owner="curated",source="no-eq"} 3
-stable_source_tested_nodes{feed="a",owner="curated",source="bad-val"} nope
+	body := `stable_source_published_nodes{feed="a",owner="curated",source="good-1"} 7
+stable_source_published_nodes{feed="a",owner="curated",source="unclosed" 3
+stable_source_published_nodes{feed="a"owner="curated",source="no-eq"} 3
+stable_source_published_nodes{feed="a",owner="curated",source="bad-val"} nope
 stable_source_valid_nodes{feed="a",owner="curated"} 3
-stable_source_tested_nodes{feed="a",owner="curated",source="nan-src"} NaN
-stable_source_tested_nodes{feed="a",owner="curated",source="neg-src"} -4
-stable_source_tested_nodes{feed="a",owner="curated",source="bad-float"} 1.2.3
-stable_source_tested_nodes 9
+stable_source_published_nodes{feed="a",owner="curated",source="nan-src"} NaN
+stable_source_published_nodes{feed="a",owner="curated",source="neg-src"} -4
+stable_source_published_nodes{feed="a",owner="curated",source="bad-float"} 1.2.3
+stable_source_published_nodes 9
 stable_source_valid_nodes{feed="a",owner="curated",source="good-2"} 6
-stable_source_tested_nodes{feed="a",owner="curated",source="good-2"} 4
+stable_source_published_nodes{feed="a",owner="curated",source="good-2"} 4
 `
 	reading, err := outcomeFixture(t, body, http.StatusOK)
 	if err != nil {
@@ -169,8 +171,8 @@ stable_source_tested_nodes{feed="a",owner="curated",source="good-2"} 4
 	}
 	want := outcomeReading{
 		Sources: map[string]sourceOutcome{
-			"good-1": {Survivors: 7, Valid: 0},
-			"good-2": {Survivors: 4, Valid: 6},
+			"good-1": {Published: 7},
+			"good-2": {Published: 4, Valid: 6},
 		},
 	}
 	if !reflect.DeepEqual(reading, want) {
@@ -184,7 +186,7 @@ stable_source_tested_nodes{feed="a",owner="curated",source="good-2"} 4
 func TestFetchOutcomesUnescapesSourceName(t *testing.T) {
 	t.Parallel()
 
-	body := `stable_source_tested_nodes{feed="f",owner="curated",source="gh-esc\"aped-2"} 4
+	body := `stable_source_published_nodes{feed="f",owner="curated",source="gh-esc\"aped-2"} 4
 stable_source_valid_nodes{feed="f",owner="curated",source="gh-back\\slash"} 5
 `
 	reading, err := outcomeFixture(t, body, http.StatusOK)
@@ -193,8 +195,8 @@ stable_source_valid_nodes{feed="f",owner="curated",source="gh-back\\slash"} 5
 	}
 	want := outcomeReading{
 		Sources: map[string]sourceOutcome{
-			`gh-esc"aped-2`: {Survivors: 4, Valid: 0},
-			`gh-back\slash`: {Survivors: 0, Valid: 5},
+			`gh-esc"aped-2`: {Published: 4},
+			`gh-back\slash`: {Published: -1, Valid: 5},
 		},
 	}
 	if !reflect.DeepEqual(reading, want) {
@@ -210,7 +212,7 @@ func TestFetchOutcomesTruncatesExponentValue(t *testing.T) {
 	t.Parallel()
 
 	body := `stable_last_success_timestamp_seconds 1.234e+03
-stable_source_tested_nodes{feed="f",owner="curated",source="exp"} 1.234e+03
+stable_source_published_nodes{feed="f",owner="curated",source="exp"} 1.234e+03
 stable_source_valid_nodes{feed="f",owner="curated",source="exp"} 2.5e+00
 `
 	reading, err := outcomeFixture(t, body, http.StatusOK)
@@ -220,7 +222,7 @@ stable_source_valid_nodes{feed="f",owner="curated",source="exp"} 2.5e+00
 	want := outcomeReading{
 		Published: 1234,
 		Sources: map[string]sourceOutcome{
-			"exp": {Survivors: 1234, Valid: 2},
+			"exp": {Published: 1234, Valid: 2},
 		},
 	}
 	if !reflect.DeepEqual(reading, want) {

@@ -18,9 +18,9 @@ already-configured source did when the 52 were measured against the live 737-sou
 directory. Thirteen of those 17 were dropped 2026-09-10, leaving four, recorded in the
 last tracked revision of `config/sources.yaml` (the live file is a gitignored local
 copy) — endpoint novelty at salvage time did not survive to the
-published list, which is the only place it pays, the reading the GitHub phase already acts on
-(`docs/guides/github.md`, probation — off `stable_source_tested_nodes`, the probe survivors;
-this cut read `stable_source_published_nodes`, what reached the list).
+published list, which is the only place it pays, the reading the crawler's probation now
+acts on for every managed source (`docs/guides/github.md`, probation — off
+`stable_source_published_nodes`, what reached the list).
 The fifth finding is a 2026-09-10
 measurement off the service's own metrics, and the sixth a 2026-08-28 measurement against a
 panel enforcing an HWID device limit; neither is from that round, and both apply to any
@@ -127,12 +127,11 @@ deployment, whitelist-gated or not.
   `kreemchek-26` 705 and `ndsphonemy-ru-arch` 919 whose nodes never passed the probe. Corpus
   context from the last cycle before the cut: 1185 configured sources of which 1128 fetched,
   91749 unique nodes merged out of 695842 endpoints counted per source pre-dedupe (a 7.6x
-  overlap), 111 published. The repo's GitHub phase acts on the same principle by another
-  reading (`docs/guides/github.md`, probation judges `stable_source_tested_nodes`, the probe
-  survivors, while this cut judged `stable_source_published_nodes`, what reached the list);
-  this is that principle applied by hand to the curated overlay, which the crawler cannot
-  touch — curated names are protected from the mint and their URLs from being mirrored —
-  over 15 days rather than its 6 cycles.
+  overlap), 111 published. The crawler's probation now applies the same
+  `stable_source_published_nodes` reading to every managed source
+  (`docs/guides/github.md`); this cut was that principle applied by hand to the curated
+  overlay, which the crawler cannot touch — curated names are protected from the mint and
+  their URLs from being mirrored — over 15 days rather than its 6 cycles.
 - **A panel with the HWID device limit on is FETCHABLE and publishes nothing, so gate 3 is
   the only one that can catch it.** Such a panel advertises `x-hwid-active: true`, and
   measured 2026-08-28 it answers a header-less fetch with **200** carrying a single
@@ -314,8 +313,8 @@ For GitHub the two diverged by two orders of magnitude: on production
 no other source produced exactly one of the 77 published nodes, against 76
 from the other 73 197 — GitHub-exclusive endpoints ~65x less likely to reach
 the published set (`docs/guides/github.md` records the full reading, the TCP
-gate that measurement refuted, and the probation that now withdraws a mint
-the probe never validates). Nothing measured at mint time predicted survival,
+gate that measurement refuted, and the probation that now withdraws any managed
+URL source publishing nothing for `CRAWL_PROBATION` consecutive published cycles). Nothing measured at mint time predicted survival,
 so the three gates above stay exactly as they are: this is a limit of the
 MARGINAL gate — it prices what a candidate ADDS, not whether it will SURVIVE —
 and the correction is post-mint withdrawal, not a new admission gate.
@@ -323,12 +322,12 @@ and the correction is post-mint withdrawal, not a new admission gate.
 GitHub-minted sources are not a second kind of managed entry. They join the
 same `live` map, carry `managed: true`, and are aged, retired and pruned by
 the same machinery as every other managed source — "Retiring a source" below
-applies to them verbatim, and probation (github.md) adds one GitHub-only
-withdrawal path on top of it. Only the naming and attribution differ from the
-Telegram shape the next section dissects: a GitHub mint is named
-`gh-<owner>-<repo>` (plus an ordinal when the stem is taken) rather than
-`<channel-slug>-<postid>`, with `feed: gh:<owner>/<repo>` instead of a channel
-slug.
+applies to them verbatim, and probation (`docs/guides/github.md`) judges every
+managed URL source by `stable_source_published_nodes`. Only the naming and
+attribution differ from the Telegram shape the next section dissects: a GitHub
+mint is named `gh-<owner>-<repo>` (plus an ordinal when the stem is taken)
+rather than `<channel-slug>-<postid>`, with `feed: gh:<owner>/<repo>` instead
+of a channel slug.
 
 ## What a managed source entry means
 

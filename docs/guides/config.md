@@ -90,6 +90,14 @@ but the next cycle that rediscovers it mints it back, oscillating in and out of
 the corpus every probation window. There is no separate stamp TTL for
 withdrawals; the two share the one key (`docs/guides/github.md`, probation).
 
+Source probation applies to every managed URL source (Telegram and GitHub) and
+judges `stable_source_published_nodes`: a source with zero published nodes for
+`CRAWL_PROBATION` consecutive published service cycles is withdrawn. It reads
+the service exposition from `CRAWL_OUTCOMES` (`withholdCondemned` /
+`sourceWithdrawals` in `internal/crawl/probation.go`); hand-added entries and
+the inline aggregate are never folded. Both keys default to the compiled-in
+values below.
+
 The credential has two sources: the `GITHUB_TOKEN` env var itself, or the
 file named by `GITHUB_TOKEN_FILE` (the agenix pattern `geoblock.gemini.key_file`
 already uses). Empty disables the phase rather than degrading it, because
@@ -109,8 +117,8 @@ operator-provided token file may be absent without failing the cycle — and
 |`GITHUB_MIN_NOVEL`|`100`|endpoints a file must add to be minted|
 |`GITHUB_FRESH`|`504h`|how recently a repository must have been pushed|
 |`GITHUB_MAX_SOURCES`|`60`|GitHub-minted sources allowed to exist at once (150 until probation shipped)|
-|`GITHUB_OUTCOMES`|`http://sub-preprocessor:9090/metrics`|the service metrics endpoint probation reads `stable_source_tested_nodes` and the `stable_last_success_timestamp_seconds` clock from, once per cycle|
-|`GITHUB_PROBATION`|`6`|consecutive survivor-free PUBLISHED service cycles before a GitHub-minted source is withdrawn (mirrors the 6-cycle not-live retirement rule)|
+|`CRAWL_OUTCOMES`|`http://sub-preprocessor:9090/metrics`|the service metrics endpoint source probation reads `stable_source_published_nodes` and `stable_last_success_timestamp_seconds` from, once per cycle|
+|`CRAWL_PROBATION`|`6`|consecutive published service cycles with zero published nodes before a managed source is withdrawn|
 |`GITHUB_CENSUS_TTL`|`6h`|how long a census is reused before rebuilding|
 |`GITHUB_CENSUS`|`/config/.crawler-census.bin`|census file path|
 |`GITHUB_CONCURRENCY`|`8`|parallel candidate fetches|

@@ -604,7 +604,7 @@ vendor the dashboard into the nixos repo.
   stuck near zero over days ⇒ the same-group carve-out is misfiring and intra-forum recursion is
   effectively dead — operator guidance rather than an automated alarm: nothing fires on it, so check
   that before concluding the forums themselves dried up.
-- **The GitHub discovery phase's ten counters share the topic family's label-less lifetime shape,
+- **The GitHub discovery phase's nine counters plus the shared withdrawal counter share the topic family's label-less lifetime shape,
   and they sit in the `Crawler: GitHub` row (row panel 28, retitled 2026-09-14 when the Telegram
   row joined it) holding panels 29-33, every target an `increase(...,[1h])` over the lifetime counter,
   because a raw cumulative read would only climb.** Rendered by the same `writeCrawl`
@@ -638,19 +638,16 @@ vendor the dashboard into the nixos repo.
   `raw.githubusercontent.com` 404 for a file that vanished between the tree listing and the fetch,
   or a body over the subscription size cap (10 MiB), raises it with no token or network fault.
   Read it as a rate: a low steady value is candidate churn, a step change is the token, the
-  network, or a GitHub outage. The tenth and last is the withdrawal counter (panel 33):
-  `stable_crawl_github_withdrawn_total` counts the GitHub-minted sources that probation
-  actually withdrew in that cycle — sources minted on novelty that the probe never validated —
-  dropped from `private.yaml` and dead-stamped after `GITHUB_PROBATION` consecutive
-  survivor-free PUBLISHED service cycles (the model and its fail-safe rule:
-  `docs/guides/github.md`). One cycle withdraws at most a quarter of the phase's own
-  population (never fewer than two), longest-barren-first, warning when more came due than
-  the cap admits — so on a capped cycle the counter trails the verdict: the deferred stay
-  due with a streak that only grows and are counted in the cycles that withdraw them, and
-  the per-cycle warn log line carries the due-vs-withdrawn split. Read it as a rate
-  against the intake: a rise means the withdrawal path is working, and a rise to the size
-  of the intake means the phase is paying nothing — mining and withdrawing at the same
-  pace, which points at the mint's gates rather than the probe.
+  network, or a GitHub outage. The last is the withdrawal counter (panel 33):
+  `stable_crawl_sources_withdrawn_total` counts managed sources probation actually withdrew
+  in that cycle — dropped from `private.yaml` and dead-stamped after `CRAWL_PROBATION`
+  consecutive published service cycles with zero `stable_source_published_nodes` (the model
+  and its fail-safe rule: `docs/guides/github.md`). One cycle withdraws at most
+  `max(2, population*25/100)` sources (a quarter, never fewer than two), longest-barren-first, warning when more
+  came due than the cap admits — so on a capped cycle the counter trails the verdict: the
+  deferred stay due with a streak that only grows and are counted in the cycles that
+  withdraw them, and the per-cycle warn log line carries the due-vs-withdrawn split. Read it
+  as a rate against the intake: a rise means the withdrawal path is working.
 
 ## Visual conventions
 

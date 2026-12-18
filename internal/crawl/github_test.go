@@ -714,7 +714,7 @@ func TestPruneGitHubReposDropsStaleAndCaps(t *testing.T) {
 	}
 }
 
-// TestFoldOutcomeAdvancingPublishIncrementsBarren: a survivor-free fold on a
+// TestFoldOutcomeAdvancingPublishIncrementsBarren: a zero-published fold on a
 // reading whose publish timestamp is newer than the record's must advance the
 // barren streak — the count the withdrawal half of the phase compares against
 // opts.Probation. A fold that never stored would leave every source at zero
@@ -732,7 +732,7 @@ func TestFoldOutcomeAdvancingPublishIncrementsBarren(t *testing.T) {
 		t.Fatalf("record after first fold = %+v, want barren 1 at publish %d, first_seen %v and no last_live", rec, publishedAt(1), first)
 	}
 	if got := st.foldOutcome("gh-a", 0, publishedAt(2), first.Add(time.Hour)); got != 2 {
-		t.Errorf("second barren fold = %d, want 2: each newly published survivor-free cycle must count", got)
+		t.Errorf("second barren fold = %d, want 2: each new publish with zero published nodes must count", got)
 	}
 	if rec := st.Probation["gh-a"]; rec.Barren != 2 || rec.Published != publishedAt(2) {
 		t.Errorf("record = %+v, want barren 2 at publish %d", rec, publishedAt(2))
@@ -771,12 +771,12 @@ func TestFoldOutcomeSamePublishFoldedOnce(t *testing.T) {
 	}
 }
 
-// TestFoldOutcomeSurvivorResetsAndStampsLastLive: one survivor ends the barren
+// TestFoldOutcomePublishedResetsAndStampsLastLive: one published node ends the barren
 // streak and records when the source last proved itself, and a later
-// survivor-free PUBLISHED cycle restarts the count from one rather than
+// zero-published PUBLISHED cycle restarts the count from one rather than
 // resuming it — a source that answered live mid-window must earn its own full
 // window again.
-func TestFoldOutcomeSurvivorResetsAndStampsLastLive(t *testing.T) {
+func TestFoldOutcomePublishedResetsAndStampsLastLive(t *testing.T) {
 	t.Parallel()
 
 	var st state
@@ -890,7 +890,7 @@ func TestPruneProbationDropsOnlyRecordsAbsentFromKnown(t *testing.T) {
 		"gh-gone": {Barren: 4, Published: publishedAt(9), FirstSeen: now},
 	}}
 	st.dirty = false
-	st.pruneProbation(map[string]struct{}{"gh-a": {}, "gh-b": {}})
+	st.pruneProbation(map[string]string{"gh-a": "", "gh-b": ""})
 	if len(st.Probation) != 2 || st.Probation["gh-gone"] != (probationState{}) {
 		t.Fatalf("prune kept %+v, want gh-a and gh-b only", st.Probation)
 	}
@@ -917,7 +917,7 @@ func TestProbationPruneAndForgetNoOpLeaveStateClean(t *testing.T) {
 	if st.dirty {
 		t.Error("forgetting a name no record holds dirtied the state")
 	}
-	st.pruneProbation(map[string]struct{}{"gh-a": {}, "gh-b": {}})
+	st.pruneProbation(map[string]string{"gh-a": "", "gh-b": ""})
 	if st.dirty {
 		t.Error("pruning a known set that covers every record dirtied the state")
 	}
@@ -934,25 +934,22 @@ func TestProbationPruneAndForgetNoOpLeaveStateClean(t *testing.T) {
 // compared, never stored as a time.
 func publishedAt(n int) uint64 { return 1_000_000 + uint64(n)*60 }
 
-// probationExposition renders the outcome families a gh source reading carries:
-// the publish clock (stable_last_success_timestamp_seconds) and, per source,
-// the tested/valid pair with the given survivor count. It is deliberately
-// minimal — the parser ignores every other family the service renders.
-func probationExposition(published uint64, survivors map[string]int) string {
+// probationExposition renders the outcome families a source reading carries:
+// the publish clock and, per source, the published/valid pair.
+func probationExposition(published uint64, publishedNodes map[string]int) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "stable_last_success_timestamp_seconds %d\n", published)
-	for name, n := range survivors {
-		fmt.Fprintf(&b, "stable_source_tested_nodes{feed=\"gh\",owner=\"crawler\",source=\"%s\"} %d\n", name, n)
+	for name, n := range publishedNodes {
+		fmt.Fprintf(&b, "stable_source_published_nodes{feed=\"gh\",owner=\"crawler\",source=\"%s\"} %d\n", name, n)
 		fmt.Fprintf(&b, "stable_source_valid_nodes{feed=\"gh\",owner=\"crawler\",source=\"%s\"} 0\n", name)
 	}
 	return b.String()
 }
 
-// readingStep is one request's answer from a scripted outcomes server: the
-// publish timestamp the exposition reports and each named source's survivors.
+// readingStep is one request's answer from a scripted outcomes server.
 type readingStep struct {
-	published uint64
-	survivors map[string]int
+	published      uint64
+	publishedNodes map[string]int
 }
 
 // probationServer serves one readingStep per request. Requests past the script
@@ -970,14 +967,14 @@ func probationServer(t *testing.T, script []readingStep) (*httptest.Server, *ato
 		} else {
 			step.published = publishedAt(i + 1)
 		}
-		io.WriteString(w, probationExposition(step.published, step.survivors))
+		io.WriteString(w, probationExposition(step.published, step.publishedNodes))
 	}))
 	t.Cleanup(srv.Close)
 	return srv, &hits
 }
 
-// ghManagedFile returns a private file holding only gh-minted managed sources,
-// the population githubWithdrawals is allowed to fold.
+// ghManagedFile returns a private file holding managed sources,
+// the population sourceWithdrawals is allowed to fold.
 func ghManagedFile(names ...string) privateFile {
 	var pf privateFile
 	for _, name := range names {
@@ -989,7 +986,7 @@ func ghManagedFile(names ...string) privateFile {
 	return pf
 }
 
-// TestGithubWithdrawalsFailsSafe pins the withdrawal half's ground rule: a
+// TestSourceWithdrawalsFailsSafe pins the withdrawal half's ground rule: a
 // source must never be condemned on missing evidence. Each failure shape — an
 // endpoint that refuses the connection, one answering 500, a 2xx body with no
 // source rows, a reading whose publish timestamp has not moved past the fold
@@ -998,7 +995,7 @@ func ghManagedFile(names ...string) privateFile {
 // GitHub corpus at once. The residue record (a name the file no longer holds)
 // is the tripwire for the "keep going anyway" bug: only a successful reading
 // may prune residue, never an aborted one.
-func TestGithubWithdrawalsFailsSafe(t *testing.T) {
+func TestSourceWithdrawalsFailsSafe(t *testing.T) {
 	t.Parallel()
 
 	const probation = 3
@@ -1015,7 +1012,7 @@ func TestGithubWithdrawalsFailsSafe(t *testing.T) {
 		}
 		st := &state{Probation: probs}
 		c := &Crawler{
-			opts:       Options{GitHub: GitHubOptions{Enabled: true, Probation: probation, OutcomesURL: url}},
+			opts:       Options{Probation: probation, OutcomesURL: url},
 			httpClient: &http.Client{},
 			logger:     zerolog.New(logBuf),
 		}
@@ -1039,7 +1036,7 @@ func TestGithubWithdrawalsFailsSafe(t *testing.T) {
 		var logBuf bytes.Buffer
 		st, pf, c := newFixture(t, url, true, &logBuf)
 		before := maps.Clone(st.Probation)
-		got := c.githubWithdrawals(context.Background(), st, pf)
+		got := c.sourceWithdrawals(context.Background(), st, pf)
 		assertUntouched(t, st, before, got)
 		if !strings.Contains(logBuf.String(), "outcomes unreadable") {
 			t.Errorf("the refusal was not logged as unreadable, got %q", logBuf.String())
@@ -1055,7 +1052,7 @@ func TestGithubWithdrawalsFailsSafe(t *testing.T) {
 		var logBuf bytes.Buffer
 		st, pf, c := newFixture(t, srv.URL, true, &logBuf)
 		before := maps.Clone(st.Probation)
-		got := c.githubWithdrawals(context.Background(), st, pf)
+		got := c.sourceWithdrawals(context.Background(), st, pf)
 		assertUntouched(t, st, before, got)
 		if !strings.Contains(logBuf.String(), "outcomes unreadable") {
 			t.Errorf("the 500 was not logged as unreadable, got %q", logBuf.String())
@@ -1071,7 +1068,7 @@ func TestGithubWithdrawalsFailsSafe(t *testing.T) {
 		var logBuf bytes.Buffer
 		st, pf, c := newFixture(t, srv.URL, true, &logBuf)
 		before := maps.Clone(st.Probation)
-		got := c.githubWithdrawals(context.Background(), st, pf)
+		got := c.sourceWithdrawals(context.Background(), st, pf)
 		assertUntouched(t, st, before, got)
 		if !strings.Contains(logBuf.String(), "carry no sources") {
 			t.Errorf("the empty reading was not logged, got %q", logBuf.String())
@@ -1084,11 +1081,11 @@ func TestGithubWithdrawalsFailsSafe(t *testing.T) {
 		// that publish again: any number of crawler reads — or failed service
 		// cycles — re-rendering the frozen snapshot must count once.
 		srv, hits := probationServer(t, []readingStep{
-			{published: publishedAt(7), survivors: map[string]int{"gh-a": 0, "gh-b": 0}},
+			{published: publishedAt(7), publishedNodes: map[string]int{"gh-a": 0, "gh-b": 0}},
 		})
 		st, pf, c := newFixture(t, srv.URL, false, &bytes.Buffer{})
 		before := maps.Clone(st.Probation)
-		got := c.githubWithdrawals(context.Background(), st, pf)
+		got := c.sourceWithdrawals(context.Background(), st, pf)
 		assertUntouched(t, st, before, got)
 		if hits.Load() != 1 {
 			t.Errorf("hits = %d, want 1: the endpoint must be read exactly once", hits.Load())
@@ -1101,11 +1098,11 @@ func TestGithubWithdrawalsFailsSafe(t *testing.T) {
 		// does not manage: the managed gh sources were not probed in that
 		// published cycle, which is missing evidence, not a barren one.
 		srv, hits := probationServer(t, []readingStep{
-			{published: publishedAt(8), survivors: map[string]int{"some-telegram-source": 1}},
+			{published: publishedAt(8), publishedNodes: map[string]int{"some-telegram-source": 1}},
 		})
 		st, pf, c := newFixture(t, srv.URL, false, &bytes.Buffer{})
 		before := maps.Clone(st.Probation)
-		got := c.githubWithdrawals(context.Background(), st, pf)
+		got := c.sourceWithdrawals(context.Background(), st, pf)
 		assertUntouched(t, st, before, got)
 		if hits.Load() != 1 {
 			t.Errorf("hits = %d, want 1: the endpoint must be read exactly once", hits.Load())
@@ -1119,14 +1116,14 @@ const probationDoomedURL = "https://gh-solo.example/sub"
 
 func probationFold(t *testing.T, c *Crawler, st *state, pf privateFile) map[string]struct{} {
 	t.Helper()
-	return c.githubWithdrawals(context.Background(), st, pf)
+	return c.sourceWithdrawals(context.Background(), st, pf)
 }
 
 // probationCondemnFold asserts the fold that ends the window: it withdraws
 // exactly url, raises the process-wide counter once, and forgets the record.
 func probationCondemnFold(t *testing.T, c *Crawler, st *state, pf privateFile, url string) {
 	t.Helper()
-	before := metrics.Crawl.GitHubWithdrawn.Load()
+	before := metrics.Crawl.SourcesWithdrawn.Load()
 	got := probationFold(t, c, st, pf)
 	if len(got) != 1 {
 		t.Fatalf("withdrawn = %v, want exactly %s", got, url)
@@ -1134,7 +1131,7 @@ func probationCondemnFold(t *testing.T, c *Crawler, st *state, pf privateFile, u
 	if _, ok := got[url]; !ok {
 		t.Fatalf("withdrawn = %v, want it to contain %s", got, url)
 	}
-	if d := metrics.Crawl.GitHubWithdrawn.Load() - before; d != 1 {
+	if d := metrics.Crawl.SourcesWithdrawn.Load() - before; d != 1 {
 		t.Errorf("withdrawn counter rose by %d, want 1", d)
 	}
 	if _, held := st.Probation["gh-solo"]; held {
@@ -1142,21 +1139,21 @@ func probationCondemnFold(t *testing.T, c *Crawler, st *state, pf privateFile, u
 	}
 }
 
-// TestGithubWithdrawalsWithdrawsAfterTheProbationWindow drives the withdrawal
+// TestSourceWithdrawalsWithdrawsAfterTheProbationWindow drives the withdrawal
 // half end to end against a scripted metrics server: readings with an
 // advancing publish timestamp fold into the state, and a source observed
-// survivor-free across exactly opts.Probation published cycles is withdrawn
+// zero-published across exactly opts.Probation published cycles is withdrawn
 // where one cycle short is not.
-func TestGithubWithdrawalsWithdrawsAfterTheProbationWindow(t *testing.T) {
+func TestSourceWithdrawalsWithdrawsAfterTheProbationWindow(t *testing.T) {
 	// Not parallel: asserts the process-wide withdrawn counter's delta.
 	{
 		srv, hits := probationServer(t, []readingStep{
-			{published: publishedAt(1), survivors: map[string]int{"gh-solo": 0}},
-			{published: publishedAt(2), survivors: map[string]int{"gh-solo": 0}},
-			{published: publishedAt(3), survivors: map[string]int{"gh-solo": 0}},
+			{published: publishedAt(1), publishedNodes: map[string]int{"gh-solo": 0}},
+			{published: publishedAt(2), publishedNodes: map[string]int{"gh-solo": 0}},
+			{published: publishedAt(3), publishedNodes: map[string]int{"gh-solo": 0}},
 		})
 		c := &Crawler{
-			opts:       Options{GitHub: GitHubOptions{Enabled: true, Probation: 3, OutcomesURL: srv.URL}},
+			opts:       Options{Probation: 3, OutcomesURL: srv.URL},
 			httpClient: srv.Client(),
 			logger:     zerolog.Nop(),
 		}
@@ -1182,21 +1179,21 @@ func TestGithubWithdrawalsWithdrawsAfterTheProbationWindow(t *testing.T) {
 	}
 }
 
-// TestGithubWithdrawalsSurvivorRestartsTheStreak: one probe survivor mid-window
+// TestSourceWithdrawalsPublishedNodeRestartsTheStreak: one published node mid-window
 // buys the source a fresh full window, so the publish that would have condemned
 // it under a never-reset streak withdraws nothing.
-func TestGithubWithdrawalsSurvivorRestartsTheStreak(t *testing.T) {
+func TestSourceWithdrawalsPublishedNodeRestartsTheStreak(t *testing.T) {
 	// Not parallel: asserts the process-wide withdrawn counter's delta.
 	{
 		srv, hits := probationServer(t, []readingStep{
-			{published: publishedAt(1), survivors: map[string]int{"gh-solo": 0}},
-			{published: publishedAt(2), survivors: map[string]int{"gh-solo": 1}},
-			{published: publishedAt(3), survivors: map[string]int{"gh-solo": 0}},
-			{published: publishedAt(4), survivors: map[string]int{"gh-solo": 0}},
-			{published: publishedAt(5), survivors: map[string]int{"gh-solo": 0}},
+			{published: publishedAt(1), publishedNodes: map[string]int{"gh-solo": 0}},
+			{published: publishedAt(2), publishedNodes: map[string]int{"gh-solo": 1}},
+			{published: publishedAt(3), publishedNodes: map[string]int{"gh-solo": 0}},
+			{published: publishedAt(4), publishedNodes: map[string]int{"gh-solo": 0}},
+			{published: publishedAt(5), publishedNodes: map[string]int{"gh-solo": 0}},
 		})
 		c := &Crawler{
-			opts:       Options{GitHub: GitHubOptions{Enabled: true, Probation: 3, OutcomesURL: srv.URL}},
+			opts:       Options{Probation: 3, OutcomesURL: srv.URL},
 			httpClient: srv.Client(),
 			logger:     zerolog.Nop(),
 		}
@@ -1226,17 +1223,17 @@ func TestGithubWithdrawalsSurvivorRestartsTheStreak(t *testing.T) {
 	}
 }
 
-// TestGithubWithdrawalsFailedServiceCyclesDoNotCondemn pins the bug the clock
+// TestSourceWithdrawalsFailedServiceCyclesDoNotCondemn pins the bug the clock
 // change exists for. When the service's cycles error out, only
 // stable_cycles_total (the attempt counter) and stable_cycle_failures_total
 // move; the per-source gauges and stable_last_success_timestamp_seconds keep
 // describing the last PUBLISHED report, frozen. Folding on the attempt counter
-// would read that one survivor-free report once per crawler cycle and condemn
+// would read that one zero-published report once per crawler cycle and condemn
 // the source on re-renders of a snapshot the service never re-published;
 // folding on the publish timestamp must count the single published reading
 // exactly once, no matter how many failed cycles pile up between crawler
 // folds.
-func TestGithubWithdrawalsFailedServiceCyclesDoNotCondemn(t *testing.T) {
+func TestSourceWithdrawalsFailedServiceCyclesDoNotCondemn(t *testing.T) {
 	const probation = 2
 	var attempts atomic.Int64
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -1247,7 +1244,7 @@ func TestGithubWithdrawalsFailedServiceCyclesDoNotCondemn(t *testing.T) {
 	}))
 	defer srv.Close()
 	c := &Crawler{
-		opts:       Options{GitHub: GitHubOptions{Enabled: true, Probation: probation, OutcomesURL: srv.URL}},
+		opts:       Options{Probation: probation, OutcomesURL: srv.URL},
 		httpClient: srv.Client(),
 		logger:     zerolog.Nop(),
 	}
@@ -1255,7 +1252,7 @@ func TestGithubWithdrawalsFailedServiceCyclesDoNotCondemn(t *testing.T) {
 	var st state
 	for i := range 6 {
 		if got := probationFold(t, c, &st, pf); len(got) != 0 {
-			t.Fatalf("fold %d of a failed-service run withdrew %v; only a newly PUBLISHED survivor-free cycle may condemn", i+1, got)
+			t.Fatalf("fold %d of a failed-service run withdrew %v; only a newly PUBLISHED zero-published cycle may condemn", i+1, got)
 		}
 	}
 	if rec := st.Probation["gh-solo"]; rec.Barren != 1 || rec.Published != publishedAt(1) ||
@@ -1267,16 +1264,16 @@ func TestGithubWithdrawalsFailedServiceCyclesDoNotCondemn(t *testing.T) {
 	}
 }
 
-// TestGithubWithdrawalsCapsAWipeAtAQuarterPerCycle: one fold must not be able
+// TestSourceWithdrawalsCapsAWipeAtAQuarterPerCycle: one fold must not be able
 // to withdraw the whole GitHub corpus. A single bad service cycle freezes
-// every per-source row survivor-free at once — the shape of the mass-death
+// every per-source row zero-published at once — the shape of the mass-death
 // verdict that made the crawler refuse bulk prunes (allowShrink) — and
 // probation rides the curated deny path those guards deliberately do not
 // police. withdrawRoom caps the damage at a quarter of the population, deepest
 // barren first: this fold of 20 due sources withdraws exactly the 5
 // longest-barren, logs the warn that the cap bit, and leaves the other 15
 // holding their records for the next cycle.
-func TestGithubWithdrawalsCapsAWipeAtAQuarterPerCycle(t *testing.T) {
+func TestSourceWithdrawalsCapsAWipeAtAQuarterPerCycle(t *testing.T) {
 	// Not parallel: asserts the process-wide withdrawn counter's delta.
 	const probation = 3
 	now := time.Now()
@@ -1300,18 +1297,18 @@ func TestGithubWithdrawalsCapsAWipeAtAQuarterPerCycle(t *testing.T) {
 		allBarren[name] = 0
 	}
 	srv, hits := probationServer(t, []readingStep{
-		{published: publishedAt(1), survivors: allBarren},
+		{published: publishedAt(1), publishedNodes: allBarren},
 	})
 	var logBuf bytes.Buffer
 	c := &Crawler{
-		opts:       Options{GitHub: GitHubOptions{Enabled: true, Probation: probation, OutcomesURL: srv.URL}},
+		opts:       Options{Probation: probation, OutcomesURL: srv.URL},
 		httpClient: srv.Client(),
 		logger:     zerolog.New(&logBuf),
 	}
 	pf := ghManagedFile(names...)
 	st := &state{Probation: probs}
 
-	before := metrics.Crawl.GitHubWithdrawn.Load()
+	before := metrics.Crawl.SourcesWithdrawn.Load()
 	got := probationFold(t, c, st, pf)
 	want := make(map[string]struct{}, 5)
 	for i := range 5 { // the five deepest of the barren-10 group: gh-00..gh-04
@@ -1320,7 +1317,7 @@ func TestGithubWithdrawalsCapsAWipeAtAQuarterPerCycle(t *testing.T) {
 	if !maps.Equal(got, want) {
 		t.Errorf("withdrawn = %v, want exactly the 5 longest-barren %v", got, want)
 	}
-	if d := metrics.Crawl.GitHubWithdrawn.Load() - before; d != 5 {
+	if d := metrics.Crawl.SourcesWithdrawn.Load() - before; d != 5 {
 		t.Errorf("withdrawn counter rose by %d, want 5", d)
 	}
 	if !strings.Contains(logBuf.String(), "more sources came due") {
@@ -1340,14 +1337,14 @@ func TestGithubWithdrawalsCapsAWipeAtAQuarterPerCycle(t *testing.T) {
 	}
 }
 
-// TestGithubWithdrawalsFloorWithdrawsTheNextBatchNextCycle: withdrawRoom never
+// TestSourceWithdrawalsFloorWithdrawsTheNextBatchNextCycle: withdrawRoom never
 // drops below minWithdrawFloor, so a 4-source corpus that all comes due clears
 // two sources per fold, not the quarter-share one — and the two the cap held
 // back keep their records, so the next fold (the publish clock advanced)
 // withdraws exactly the next batch. Without the floor a small corpus would
 // dribble out one source per cycle; without the cap the first fold would take
 // all four in one write.
-func TestGithubWithdrawalsFloorWithdrawsTheNextBatchNextCycle(t *testing.T) {
+func TestSourceWithdrawalsFloorWithdrawsTheNextBatchNextCycle(t *testing.T) {
 	// Not parallel: asserts the process-wide withdrawn counter's delta.
 	const probation = 3
 	names := []string{"gh-a", "gh-b", "gh-c", "gh-d"}
@@ -1356,8 +1353,8 @@ func TestGithubWithdrawalsFloorWithdrawsTheNextBatchNextCycle(t *testing.T) {
 		allBarren[name] = 0
 	}
 	srv, hits := probationServer(t, []readingStep{
-		{published: publishedAt(1), survivors: allBarren},
-		{published: publishedAt(2), survivors: allBarren},
+		{published: publishedAt(1), publishedNodes: allBarren},
+		{published: publishedAt(2), publishedNodes: allBarren},
 	})
 	now := time.Now()
 	probs := make(map[string]probationState, len(names))
@@ -1367,7 +1364,7 @@ func TestGithubWithdrawalsFloorWithdrawsTheNextBatchNextCycle(t *testing.T) {
 		probs[name] = probationState{Barren: probation, Published: publishedAt(0), FirstSeen: now}
 	}
 	c := &Crawler{
-		opts:       Options{GitHub: GitHubOptions{Enabled: true, Probation: probation, OutcomesURL: srv.URL}},
+		opts:       Options{Probation: probation, OutcomesURL: srv.URL},
 		httpClient: srv.Client(),
 		logger:     zerolog.Nop(),
 	}
@@ -1375,13 +1372,13 @@ func TestGithubWithdrawalsFloorWithdrawsTheNextBatchNextCycle(t *testing.T) {
 	st := &state{Probation: probs}
 	url := func(name string) string { return fmt.Sprintf("https://%s.example/sub", name) }
 
-	before := metrics.Crawl.GitHubWithdrawn.Load()
+	before := metrics.Crawl.SourcesWithdrawn.Load()
 	got := probationFold(t, c, st, pf)
 	want := map[string]struct{}{url("gh-a"): {}, url("gh-b"): {}}
 	if !maps.Equal(got, want) {
 		t.Fatalf("first fold withdrew %v, want the floor's %v: two of the four due", got, want)
 	}
-	if d := metrics.Crawl.GitHubWithdrawn.Load() - before; d != 2 {
+	if d := metrics.Crawl.SourcesWithdrawn.Load() - before; d != 2 {
 		t.Errorf("withdrawn counter rose by %d, want 2", d)
 	}
 	// The held-back pair kept its records, deepened by this fold's reading.
@@ -1397,7 +1394,7 @@ func TestGithubWithdrawalsFloorWithdrawsTheNextBatchNextCycle(t *testing.T) {
 	if !maps.Equal(got, want) {
 		t.Fatalf("second fold withdrew %v, want the next batch %v", got, want)
 	}
-	if d := metrics.Crawl.GitHubWithdrawn.Load() - before; d != 4 {
+	if d := metrics.Crawl.SourcesWithdrawn.Load() - before; d != 4 {
 		t.Errorf("withdrawn counter rose by %d across two folds, want 4", d)
 	}
 	if hits.Load() != 2 {
@@ -1405,7 +1402,7 @@ func TestGithubWithdrawalsFloorWithdrawsTheNextBatchNextCycle(t *testing.T) {
 	}
 }
 
-// TestGithubWithdrawalsStaleReadingDoesNotDrainTheDeferred pins the guard the
+// TestSourceWithdrawalsStaleReadingDoesNotDrainTheDeferred pins the guard the
 // cap depends on. A record the cap deferred is already at the window and
 // foldOutcome hands that carried streak back unchanged on a read whose publish
 // timestamp has not advanced, so re-serving the same timestamp — a crawler
@@ -1413,7 +1410,7 @@ func TestGithubWithdrawalsFloorWithdrawsTheNextBatchNextCycle(t *testing.T) {
 // re-rendering the frozen snapshot — must withdraw nothing and leave every
 // deferred record alone: only a reading that moved the record's clock may
 // condemn it, and only then does the next tranche go.
-func TestGithubWithdrawalsStaleReadingDoesNotDrainTheDeferred(t *testing.T) {
+func TestSourceWithdrawalsStaleReadingDoesNotDrainTheDeferred(t *testing.T) {
 	// Not parallel: asserts the process-wide withdrawn counter's delta.
 	const probation = 2
 	names := make([]string, 8)
@@ -1432,20 +1429,20 @@ func TestGithubWithdrawalsStaleReadingDoesNotDrainTheDeferred(t *testing.T) {
 	// the shape of a crawler cycle run twice inside one service publish, or of
 	// failed service cycles re-rendering the frozen snapshot.
 	barren := make(map[string]int, 6)
-	survivors := make(map[string]int, 6)
+	publishedNodes := make(map[string]int, 6)
 	for _, name := range names[2:] {
 		barren[name] = 0
-		survivors[name] = 0
+		publishedNodes[name] = 0
 	}
-	survivors["gh-04"] = 1
-	survivors["gh-05"] = 1
+	publishedNodes["gh-04"] = 1
+	publishedNodes["gh-05"] = 1
 	srv, hits := probationServer(t, []readingStep{
-		{published: publishedAt(1), survivors: allBarren},
-		{published: publishedAt(1), survivors: barren},
-		{published: publishedAt(2), survivors: survivors},
+		{published: publishedAt(1), publishedNodes: allBarren},
+		{published: publishedAt(1), publishedNodes: barren},
+		{published: publishedAt(2), publishedNodes: publishedNodes},
 	})
 	c := &Crawler{
-		opts:       Options{GitHub: GitHubOptions{Enabled: true, Probation: probation, OutcomesURL: srv.URL}},
+		opts:       Options{Probation: probation, OutcomesURL: srv.URL},
 		httpClient: srv.Client(),
 		logger:     zerolog.Nop(),
 	}
@@ -1453,13 +1450,13 @@ func TestGithubWithdrawalsStaleReadingDoesNotDrainTheDeferred(t *testing.T) {
 	pf := ghManagedFile(names...)
 	url := func(name string) string { return fmt.Sprintf("https://%s.example/sub", name) }
 
-	before := metrics.Crawl.GitHubWithdrawn.Load()
+	before := metrics.Crawl.SourcesWithdrawn.Load()
 	got := probationFold(t, c, st, pf)
 	want := map[string]struct{}{url("gh-00"): {}, url("gh-01"): {}}
 	if !maps.Equal(got, want) {
 		t.Fatalf("first fold withdrew %v, want the cap's tranche %v", got, want)
 	}
-	if d := metrics.Crawl.GitHubWithdrawn.Load() - before; d != 2 {
+	if d := metrics.Crawl.SourcesWithdrawn.Load() - before; d != 2 {
 		t.Errorf("withdrawn counter rose by %d, want 2", d)
 	}
 	deferred := maps.Clone(st.Probation)
@@ -1470,7 +1467,7 @@ func TestGithubWithdrawalsStaleReadingDoesNotDrainTheDeferred(t *testing.T) {
 	if len(got) != 0 {
 		t.Fatalf("stale reading withdrew %v, want none: the deferred are at the window but this publish did not advance", got)
 	}
-	if d := metrics.Crawl.GitHubWithdrawn.Load() - before; d != 2 {
+	if d := metrics.Crawl.SourcesWithdrawn.Load() - before; d != 2 {
 		t.Errorf("stale reading moved the withdrawn counter to %d, want it frozen at 2", d)
 	}
 	if !reflect.DeepEqual(st.Probation, deferred) {
@@ -1485,7 +1482,7 @@ func TestGithubWithdrawalsStaleReadingDoesNotDrainTheDeferred(t *testing.T) {
 	if !maps.Equal(got, want) {
 		t.Fatalf("advancing fold withdrew %v, want the next tranche %v", got, want)
 	}
-	if d := metrics.Crawl.GitHubWithdrawn.Load() - before; d != 4 {
+	if d := metrics.Crawl.SourcesWithdrawn.Load() - before; d != 4 {
 		t.Errorf("withdrawn counter rose by %d across three folds, want 4", d)
 	}
 	for _, name := range []string{"gh-04", "gh-05"} {
@@ -1503,75 +1500,124 @@ func TestGithubWithdrawalsStaleReadingDoesNotDrainTheDeferred(t *testing.T) {
 	}
 }
 
-// TestGithubWithdrawalsNeverCondemnsWhatItDoesNotOwn: the fold's population is
-// the file's MANAGED gh:-feed entries only. A managed Telegram source (its
-// feed is a channel slug, not gh:) and a sheltered hand-added entry that
-// happens to carry a gh: feed are never this phase's to withdraw, however
-// barren the service's reading reports them — the phase's cap counts the same
-// population, so an ownership bug here would let probation evict the corpus's
-// own or the operator's sources.
-func TestGithubWithdrawalsNeverCondemnsWhatItDoesNotOwn(t *testing.T) {
-	// Not parallel: githubWithdrawals condemns nothing here, so the counter is
-	// untouched; the pin is the returned set and the folded population.
+// TestSourceWithdrawalsCoversTelegramAndSheltersHandAdded pins the managed-only
+// population: a Telegram-managed source is withdrawn on the same window as a
+// GitHub one, while an unmarked hand-added entry is never folded or touched.
+func TestSourceWithdrawalsCoversTelegramAndSheltersHandAdded(t *testing.T) {
 	const (
 		controlURL   = "https://gh-ctrl.example/sub"
 		telegramURL  = "https://tg.example/sub"
 		shelteredURL = "https://hand-gh.example/sub"
 	)
-
-	newFixture := func(t *testing.T) (*Crawler, privateFile) {
-		t.Helper()
-		srv, hits := probationServer(t, []readingStep{
-			{published: publishedAt(1), survivors: map[string]int{"gh-ctrl": 1, "tg-1": 0, "hand-gh": 0}},
-			{published: publishedAt(2), survivors: map[string]int{"gh-ctrl": 1, "tg-1": 0, "hand-gh": 0}},
-			{published: publishedAt(3), survivors: map[string]int{"gh-ctrl": 1, "tg-1": 0, "hand-gh": 0}},
-			{published: publishedAt(4), survivors: map[string]int{"gh-ctrl": 1, "tg-1": 0, "hand-gh": 0}},
-		})
-		var pf privateFile
-		pf.Subscriptions.Sources = []source{
-			{Name: "gh-ctrl", URL: controlURL, Feed: "gh:ctrl/repo", Managed: true},
-			{Name: "tg-1", URL: telegramURL, Feed: "some-channel", Managed: true},
-			{Name: "hand-gh", URL: shelteredURL, Feed: "gh:hand/repo"}, // sheltered: not managed
-		}
-		c := &Crawler{
-			opts:       Options{GitHub: GitHubOptions{Enabled: true, Probation: 3, OutcomesURL: srv.URL}},
-			httpClient: srv.Client(),
-			logger:     zerolog.Nop(),
-		}
-		t.Cleanup(func() {
-			if hits.Load() != 4 {
-				t.Errorf("hits = %d, want 4: one reading per fold", hits.Load())
-			}
-		})
-		return c, pf
+	srv, hits := probationServer(t, []readingStep{
+		{published: publishedAt(1), publishedNodes: map[string]int{"gh-ctrl": 1, "tg-1": 0, "hand-gh": 0}},
+		{published: publishedAt(2), publishedNodes: map[string]int{"gh-ctrl": 1, "tg-1": 0, "hand-gh": 0}},
+		{published: publishedAt(3), publishedNodes: map[string]int{"gh-ctrl": 1, "tg-1": 0, "hand-gh": 0}},
+		{published: publishedAt(4), publishedNodes: map[string]int{"gh-ctrl": 1, "hand-gh": 0}},
+	})
+	var pf privateFile
+	pf.Subscriptions.Sources = []source{
+		{Name: "gh-ctrl", URL: controlURL, Feed: "gh:ctrl/repo", Managed: true},
+		{Name: "tg-1", URL: telegramURL, Feed: "some-channel", Managed: true},
+		{Name: "inline", Body: "dmxlc3M6Ly9leGFtcGxl", Managed: true},
+		{Name: "hand-gh", URL: shelteredURL, Feed: "gh:hand/repo"},
 	}
+	c := &Crawler{
+		opts:       Options{Probation: 3, OutcomesURL: srv.URL},
+		httpClient: srv.Client(),
+		logger:     zerolog.Nop(),
+	}
+	var st state
+	for i := 1; i <= 4; i++ {
+		got := c.sourceWithdrawals(context.Background(), &st, pf)
+		if i < 3 {
+			if len(got) != 0 {
+				t.Fatalf("fold %d withdrew %v before the window closed", i, got)
+			}
+			continue
+		}
+		want := map[string]struct{}{}
+		if i == 3 {
+			want[telegramURL] = struct{}{}
+		}
+		if !maps.Equal(got, want) {
+			t.Fatalf("fold %d withdrew %v, want %v", i, got, want)
+		}
+	}
+	if rec, ok := st.Probation["gh-ctrl"]; !ok || rec.Barren != 0 || rec.Published != publishedAt(4) || rec.FirstSeen.IsZero() || rec.LastLive.IsZero() {
+		t.Errorf("control record = %+v, want barren 0 at publish %d with both stamps", rec, publishedAt(4))
+	}
+	if _, ok := st.Probation["hand-gh"]; ok {
+		t.Errorf("unmanaged hand-added entry entered probation: %+v", st.Probation)
+	}
+	if _, ok := st.Probation["inline"]; ok {
+		t.Errorf("inline aggregate entered probation: %+v", st.Probation)
+	}
+	if hits.Load() != 4 {
+		t.Errorf("hits = %d, want 4: one reading per fold", hits.Load())
+	}
+}
 
-	for _, name := range []string{"telegram source", "sheltered gh source"} {
-		t.Run(name, func(t *testing.T) {
-			c, pf := newFixture(t)
-			var st state
-			for range 4 {
-				if got := c.githubWithdrawals(context.Background(), &st, pf); len(got) != 0 {
-					t.Fatalf("withdrawn = %v, want none: nothing here is the phase's to withdraw", got)
-				}
-			}
-			if len(st.Probation) != 1 {
-				t.Fatalf("probation = %+v, want only the managed gh source folded", st.Probation)
-			}
-			if rec := st.Probation["gh-ctrl"]; rec.Barren != 0 || rec.Published != publishedAt(4) || rec.FirstSeen.IsZero() || rec.LastLive.IsZero() {
-				t.Errorf("control record = %+v, want barren 0 at publish %d with both stamps", rec, publishedAt(4))
-			}
-		})
+// TestSourceWithdrawalsUsesPublishedNodes: surviving the URL test is not
+// enough; a source with zero published nodes is withdrawn even when its tested
+// count is positive.
+func TestSourceWithdrawalsUsesPublishedNodes(t *testing.T) {
+	// Not parallel: increments the process-wide withdrawn counter.
+	const url = "https://no-published.example/sub"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		io.WriteString(w, "stable_last_success_timestamp_seconds 1000060\n")
+		io.WriteString(w, "stable_source_published_nodes{feed=\"chan\",owner=\"crawler\",source=\"tg-1\"} 0\n")
+		io.WriteString(w, "stable_source_tested_nodes{feed=\"chan\",owner=\"crawler\",source=\"tg-1\"} 5\n")
+	}))
+	defer srv.Close()
+	var pf privateFile
+	pf.Subscriptions.Sources = []source{{Name: "tg-1", URL: url, Feed: "chan", Managed: true}}
+	c := &Crawler{
+		opts:       Options{Probation: 1, OutcomesURL: srv.URL},
+		httpClient: srv.Client(),
+		logger:     zerolog.Nop(),
+	}
+	var st state
+	got := c.sourceWithdrawals(context.Background(), &st, pf)
+	if _, ok := got[url]; !ok || len(got) != 1 {
+		t.Fatalf("withdrawn = %v, want only %s", got, url)
+	}
+}
+
+func TestSourceWithdrawalsSkipsSourceWithoutPublishedRow(t *testing.T) {
+	const url = "https://missing-row.example/sub"
+	var hits atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		n := hits.Add(1)
+		fmt.Fprintf(w, "stable_last_success_timestamp_seconds %d\n", 1000060*n)
+		fmt.Fprintf(w, "stable_source_valid_nodes{feed=\"chan\",owner=\"crawler\",source=\"tg-1\"} 5\n")
+	}))
+	defer srv.Close()
+	var pf privateFile
+	pf.Subscriptions.Sources = []source{{Name: "tg-1", URL: url, Feed: "chan", Managed: true}}
+	c := &Crawler{
+		opts:       Options{Probation: 2, OutcomesURL: srv.URL},
+		httpClient: srv.Client(),
+		logger:     zerolog.Nop(),
+	}
+	var st state
+	for range 3 {
+		if got := c.sourceWithdrawals(context.Background(), &st, pf); len(got) != 0 {
+			t.Fatalf("withdrawn = %v, want none without a published row", got)
+		}
+	}
+	if len(st.Probation) != 0 {
+		t.Fatalf("probation = %+v, want no record from a valid-only reading", st.Probation)
 	}
 }
 
 // TestRunOnceProbationWithdrawsAndDoesNotRemint drives the withdrawal half
 // through a real cycle: the outcomes endpoint condemns the gh-minted source on
 // the first reading, which leaves private.yaml through the deny path while a
-// dead stamp lands in the persisted state, and the next cycle — with a channel
-// still advertising the URL, so an un-stamped URL would be minted right back —
-// neither re-mints it nor spends another outcomes read. Probation=1 keeps the
-// test to two cycles: one to condemn, one to prove the stamp holds.
+// dead stamp lands in the persisted state. The next cycle keeps it un-minted
+// despite the channel still advertising the URL; the remaining managed source
+// still causes the per-cycle outcomes read. Probation=1 keeps the test to two
+// cycles: one to condemn, one to prove the stamp holds.
 func TestRunOnceProbationWithdrawsAndDoesNotRemint(t *testing.T) {
 	// Not parallel: the cycle withdraws, incrementing the process-wide counter.
 	const (
@@ -1595,7 +1641,7 @@ func TestRunOnceProbationWithdrawsAndDoesNotRemint(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		hits.Add(1)
 		io.WriteString(w, "stable_last_success_timestamp_seconds 1755474123\n")
-		fmt.Fprintf(w, "stable_source_tested_nodes{feed=\"gh:owner/repo\",owner=\"crawler\",source=\"gh-owner-repo\"} 0\n")
+		fmt.Fprintf(w, "stable_source_published_nodes{feed=\"gh:owner/repo\",owner=\"crawler\",source=\"gh-owner-repo\"} 0\n")
 		fmt.Fprintf(w, "stable_source_valid_nodes{feed=\"gh:owner/repo\",owner=\"crawler\",source=\"gh-owner-repo\"} 0\n")
 	}))
 	defer srv.Close()
@@ -1609,7 +1655,8 @@ func TestRunOnceProbationWithdrawsAndDoesNotRemint(t *testing.T) {
 			DeadTTL:     testDeadTTL,
 			Channels:    []string{"chan"},
 			Pages:       1,
-			GitHub:      GitHubOptions{Enabled: true, Probation: 1, OutcomesURL: srv.URL},
+			Probation:   1,
+			OutcomesURL: srv.URL,
 		},
 		client: pageFetcher{pages: map[string]string{"https://t.me/s/chan": page}},
 		classifyFn: func(_ context.Context, _ *http.Client, u fetch.SubscriptionURL, _ string) (classify.Result, error) {
@@ -1669,8 +1716,8 @@ func TestRunOnceProbationWithdrawsAndDoesNotRemint(t *testing.T) {
 	if n := tgFetches.Load(); n != 2 {
 		t.Errorf("the kept URL was classified %d times, want 1 per cycle: the skip must not spill onto it", n)
 	}
-	if hits.Load() != 1 {
-		t.Errorf("outcomes reads = %d, want 1: with no gh-managed source left the endpoint must not be read again", hits.Load())
+	if hits.Load() != 2 {
+		t.Errorf("outcomes reads = %d, want 2: a managed source remains, so probation reads once per cycle", hits.Load())
 	}
 	st = loadState(statePath, zerolog.Nop())
 	if deadAt, ok = st.Dead[ghURL]; !ok || !deadAt.After(time.Now()) {

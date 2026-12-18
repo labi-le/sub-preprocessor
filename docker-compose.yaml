@@ -39,11 +39,11 @@ services:
       - ./config:/config:rw
     ports:
       # Loopback only: this surface also carries POST /crawl, an unauthenticated
-      # trigger. It exists so the crawl counters (stable_crawl_*, both the topic
-      # family and the GitHub phase's ten) are scrapable at all — the service's
-      # own :9090 renders none of them, and without a scrape the Grafana crawler
-      # row reads No data. Scraped under the sub-preprocessor job as a second
-      # target (deploy/monitoring.nix).
+      # trigger. It exists so the crawl counters (stable_crawl_*: five topic,
+      # nine GitHub-phase and the shared source-withdrawal counter) are
+      # scrapable at all — the service's own :9090 renders none of them, and
+      # without a scrape the Grafana crawler row reads No data. Scraped under
+      # the sub-preprocessor job as a second target (deploy/monitoring.nix).
       - "127.0.0.1:9092:9092"
     environment:
       # Seed channels live in config/channels.yaml (hot-reloaded each cycle).
@@ -74,15 +74,13 @@ services:
       # Explicit because the default is invisible when wrong, like CRAWL_STATE:
       # the census must sit on the writable config mount so it survives restarts.
       - GITHUB_CENSUS=/config/.crawler-census.bin
-      # Probation: a GitHub-minted source that the service's probe never validates
-      # is withdrawn after GITHUB_PROBATION (default 6) consecutive survivor-free
-      # SERVICE cycles — dropped from private.yaml and dead-stamped for CRAWL_DEAD_TTL
-      # so the next cycle does not re-mint it. The crawler reads the service's
-      # per-source outcomes (stable_source_tested_nodes) from its metrics endpoint
-      # once per cycle: GITHUB_OUTCOMES defaults to http://sub-preprocessor:9090/metrics,
-      # reachable because the sub-preprocessor service answers on port 9090 at that
-      # name on this compose network. Both keys run at their compiled-in defaults
-      # here; add an override only to retune.
+      # Source probation: a managed URL source with zero published nodes for
+      # CRAWL_PROBATION (default 6) consecutive published service cycles is
+      # dropped from private.yaml and dead-stamped for CRAWL_DEAD_TTL so the next
+      # cycle does not re-mint it. The crawler reads stable_source_published_nodes
+      # from CRAWL_OUTCOMES (default http://sub-preprocessor:9090/metrics); both
+      # keys run at their compiled-in defaults here and apply to Telegram and
+      # GitHub managed sources alike.
       # Enables the control surface the port above publishes: GET /metrics,
       # GET /healthz, POST /crawl.
       - CRAWL_HTTP=:9092

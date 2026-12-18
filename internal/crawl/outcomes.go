@@ -16,7 +16,8 @@ import (
 // sourceOutcome is one source's share of the last published stable cycle as
 // the service's metrics exposition reports it.
 type sourceOutcome struct {
-	Survivors int // stable_source_tested_nodes
+	// Published is -1 when the source had no published row; 0 is a real zero.
+	Published int // stable_source_published_nodes
 	Valid     int // stable_source_valid_nodes
 }
 
@@ -30,7 +31,7 @@ type outcomeReading struct {
 	// total — a probe failure, a cancelled cycle, a cycle that merged nothing
 	// all bump it (metrics.ObserveError) — while the per-source gauges render
 	// from the last PUBLISHED report and do not move. Folding on the attempt
-	// counter would therefore read one genuine survivor-free report six times
+	// counter would therefore read one genuine zero-published report six times
 	// and condemn on five re-renders of it. This timestamp advances exactly
 	// when those rows are replaced (metrics.Observe), which is the only moment
 	// a new observation exists. It also survives a service restart honestly:
@@ -75,10 +76,10 @@ var (
 // the metric name — a space for the label-less clock, '{' for the labeled
 // ones — so a longer name sharing the prefix is not misread.
 var (
-	publishedFamily = []byte("stable_last_success_timestamp_seconds ")
-	testedFamily    = []byte("stable_source_tested_nodes{")
-	validFamily     = []byte("stable_source_valid_nodes{")
-	sourceLabel     = []byte("source")
+	clockFamily           = []byte("stable_last_success_timestamp_seconds ")
+	sourcePublishedFamily = []byte("stable_source_published_nodes{")
+	validFamily           = []byte("stable_source_valid_nodes{")
+	sourceLabel           = []byte("source")
 )
 
 // fetchOutcomes reads the service's per-source outcomes from url and folds
@@ -150,25 +151,24 @@ func (c *countingReader) Read(p []byte) (int, error) {
 // a family but parses malformed is skipped rather than failed.
 func foldLine(reading *outcomeReading, line []byte) bool {
 	switch {
-	case bytes.HasPrefix(line, publishedFamily):
-		v, ok := parsePublished(line[len(publishedFamily):])
+	case bytes.HasPrefix(line, clockFamily):
+		v, ok := parsePublished(line[len(clockFamily):])
 		if !ok {
 			return false
 		}
 		reading.Published = v
 		return true
-	case bytes.HasPrefix(line, testedFamily):
-		return foldSample(reading, line[len(testedFamily):], true)
+	case bytes.HasPrefix(line, sourcePublishedFamily):
+		return foldSample(reading, line[len(sourcePublishedFamily):], true)
 	case bytes.HasPrefix(line, validFamily):
 		return foldSample(reading, line[len(validFamily):], false)
 	}
 	return false
 }
 
-// foldSample merges one stable_source_tested/valid_nodes line into reading;
-// tested selects the family. It reports whether the line contributed, so one
-// malformed line is skipped rather than sinking the reading.
-func foldSample(reading *outcomeReading, rest []byte, tested bool) bool {
+// foldSample merges one published/valid source row into reading. A malformed
+// line is skipped rather than sinking the reading.
+func foldSample(reading *outcomeReading, rest []byte, published bool) bool {
 	name, value, ok := splitSourceSample(rest)
 	if !ok {
 		return false
@@ -180,10 +180,13 @@ func foldSample(reading *outcomeReading, rest []byte, tested bool) bool {
 	if reading.Sources == nil {
 		reading.Sources = make(map[string]sourceOutcome, outcomesSourceHint)
 	}
-	o := reading.Sources[name]
-	if tested {
-		o.Survivors = n
+	o, seen := reading.Sources[name]
+	if published {
+		o.Published = n
 	} else {
+		if !seen {
+			o.Published = -1
+		}
 		o.Valid = n
 	}
 	reading.Sources[name] = o

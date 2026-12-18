@@ -75,8 +75,12 @@ type Options struct {
 	CuratedPaths []string // YAML files of hand-written sources (CRAWL_CURATED), read for names the mint must avoid — never crawled
 	Pages        int      // t.me/s pages (~20 msgs each) to walk back per configured seed channel
 	Prune        bool     // drop managed sources proven no longer live
-	MaxDepth     int      // repost-recursion depth; 0 = only seed channels (no recursion)
-	MaxChannels  int      // cap on discovered (non-seed) channels per cycle; 0 = defaultMaxDiscovered
+	// OutcomesURL is the service metrics endpoint probation reads; empty or a
+	// non-positive Probation keeps withdrawal off.
+	OutcomesURL string
+	Probation   int
+	MaxDepth    int // repost-recursion depth; 0 = only seed channels (no recursion)
+	MaxChannels int // cap on discovered (non-seed) channels per cycle; 0 = defaultMaxDiscovered
 	// DeadTTL is how long a URL judged DEFINITIVELY not live (gone status or
 	// origin-advertised expiry) is remembered and not fetched again on the
 	// discovery path. The zero value disables the memory outright — no
