@@ -1519,7 +1519,7 @@ func TestSourceWithdrawalsCoversTelegramAndSheltersHandAdded(t *testing.T) {
 	pf.Subscriptions.Sources = []source{
 		{Name: "gh-ctrl", URL: controlURL, Feed: "gh:ctrl/repo", Managed: true},
 		{Name: "tg-1", URL: telegramURL, Feed: "some-channel", Managed: true},
-		{Name: "inline", Body: "dmxlc3M6Ly9leGFtcGxl", Managed: true},
+		{Name: "inline", URL: "https://inline.example/sub", Body: "dmxlc3M6Ly9leGFtcGxl", Managed: true},
 		{Name: "hand-gh", URL: shelteredURL, Feed: "gh:hand/repo"},
 	}
 	c := &Crawler{
