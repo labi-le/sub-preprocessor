@@ -1510,10 +1510,10 @@ func TestSourceWithdrawalsCoversTelegramAndSheltersHandAdded(t *testing.T) {
 		shelteredURL = "https://hand-gh.example/sub"
 	)
 	srv, hits := probationServer(t, []readingStep{
-		{published: publishedAt(1), publishedNodes: map[string]int{"gh-ctrl": 1, "tg-1": 0, "hand-gh": 0}},
-		{published: publishedAt(2), publishedNodes: map[string]int{"gh-ctrl": 1, "tg-1": 0, "hand-gh": 0}},
-		{published: publishedAt(3), publishedNodes: map[string]int{"gh-ctrl": 1, "tg-1": 0, "hand-gh": 0}},
-		{published: publishedAt(4), publishedNodes: map[string]int{"gh-ctrl": 1, "hand-gh": 0}},
+		{published: publishedAt(1), publishedNodes: map[string]int{"gh-ctrl": 1, "tg-1": 0, "inline": 0, "hand-gh": 0}},
+		{published: publishedAt(2), publishedNodes: map[string]int{"gh-ctrl": 1, "tg-1": 0, "inline": 0, "hand-gh": 0}},
+		{published: publishedAt(3), publishedNodes: map[string]int{"gh-ctrl": 1, "tg-1": 0, "inline": 0, "hand-gh": 0}},
+		{published: publishedAt(4), publishedNodes: map[string]int{"gh-ctrl": 1, "inline": 0, "hand-gh": 0}},
 	})
 	var pf privateFile
 	pf.Subscriptions.Sources = []source{
