@@ -457,7 +457,10 @@ func (f *fakeApplier) Apply(config.Config) (bool, error) {
 	return !f.refuse, nil
 }
 
-func (f *fakeApplier) UseProcessor(p *preprocess.Processor) { f.used = append(f.used, p) }
+func (f *fakeApplier) UseProcessor(p *preprocess.Processor, _ config.Config) error {
+	f.used = append(f.used, p)
+	return nil
+}
 
 // TestReloadRetriesApplyAfterFailure: a failed ctl.Apply must not commit the
 // new config as current — re-saving the identical file must diff as changed
@@ -473,8 +476,8 @@ func TestReloadRetriesApplyAfterFailure(t *testing.T) {
 	if fake.calls != 1 {
 		t.Fatalf("first reload: expected 1 Apply call, got %d", fake.calls)
 	}
-	if len(fake.used) != 1 {
-		t.Fatalf("failed Apply must still publish the rebuilt processor once, got %d", len(fake.used))
+	if len(fake.used) != 0 {
+		t.Fatalf("failed Apply published a processor swap: %d", len(fake.used))
 	}
 
 	r.Reload(t.Context()) // identical file re-saved after the failure
@@ -486,8 +489,8 @@ func TestReloadRetriesApplyAfterFailure(t *testing.T) {
 	if fake.calls != 2 {
 		t.Fatalf("identical config after successful Apply must not re-apply, got %d calls", fake.calls)
 	}
-	if len(fake.used) != 1 {
-		t.Fatalf("a successful Apply publishes the processor with the policy; got %d processor-only swaps", len(fake.used))
+	if len(fake.used) != 0 {
+		t.Fatalf("Apply must not publish a separate processor swap: %d", len(fake.used))
 	}
 }
 

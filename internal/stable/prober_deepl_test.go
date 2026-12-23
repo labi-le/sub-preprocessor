@@ -116,7 +116,7 @@ func checkDeeplStatus(t *testing.T, cert tls.Certificate, tc deeplStatusCase) {
 	}
 	store := &recordingBlocklist{}
 	filters := buildNodeFilters([]string{"deepl"}, m, store, zerolog.Nop())
-	kept, rep := filters[0].apply(context.Background(), []Survivor{{Entry: Entry{Label: "node"}}}, map[string][]mihomo.Proxy{"node": {px}})
+	kept, rep := filters[0].apply(context.Background(), []Survivor{{Entry: Entry{Label: "node"}}}, map[string][]mihomo.Proxy{"node": {px}}, evidenceForSurvivors([]Survivor{{Entry: Entry{Label: "node"}}}))
 	wantKept := 0
 	if tc.verified && !tc.blocked {
 		wantKept = 1
@@ -161,7 +161,7 @@ func testDeeplCancelled(t *testing.T, cert tls.Certificate) {
 		defer cancel()
 		store := &recordingBlocklist{}
 		f := buildNodeFilters([]string{"deepl"}, m, store, zerolog.Nop())[0]
-		kept, _ := f.apply(ctx, []Survivor{{Entry: Entry{Label: "node"}}}, map[string][]mihomo.Proxy{"node": {px}})
+		kept, _ := f.apply(ctx, []Survivor{{Entry: Entry{Label: "node"}}}, map[string][]mihomo.Proxy{"node": {px}}, evidenceForSurvivors([]Survivor{{Entry: Entry{Label: "node"}}}))
 		if len(kept) != 0 || len(store.blocked) != 0 {
 			t.Fatalf("cancelled check kept=%v persisted=%v", kept, store.blocked)
 		}
@@ -174,7 +174,7 @@ func testDeeplCancelled(t *testing.T, cert tls.Certificate) {
 		px.tcpAddress, px.noUDP = "127.0.0.1:0", true
 		m := deeplTestProber(time.Second)
 		f := buildNodeFilters([]string{"deepl"}, m, nil, zerolog.Nop())[0]
-		kept, rep := f.apply(context.Background(), []Survivor{{Entry: Entry{Label: "node"}}}, map[string][]mihomo.Proxy{"node": {px}})
+		kept, rep := f.apply(context.Background(), []Survivor{{Entry: Entry{Label: "node"}}}, map[string][]mihomo.Proxy{"node": {px}}, evidenceForSurvivors([]Survivor{{Entry: Entry{Label: "node"}}}))
 		if len(kept) != 0 || rep.Dropped["unreachable"] != 1 || rep.State != FilterTripped {
 			t.Fatalf("total failure kept=%v report=%+v", kept, rep)
 		}
@@ -190,7 +190,7 @@ func testDeeplPersistence(t *testing.T, cert tls.Certificate) {
 		m := deeplTestProber(time.Second)
 		store := &recordingBlocklist{}
 		f := buildNodeFilters([]string{"deepl"}, m, store, zerolog.Nop())[0]
-		kept, rep := f.apply(context.Background(), []Survivor{{Entry: Entry{Label: "pass"}}, {Entry: Entry{Label: "block"}}, {Entry: Entry{Label: "fault"}}}, map[string][]mihomo.Proxy{"pass": {a}, "block": {b}, "fault": {c}})
+		kept, rep := f.apply(context.Background(), []Survivor{{Entry: Entry{Label: "pass"}}, {Entry: Entry{Label: "block"}}, {Entry: Entry{Label: "fault"}}}, map[string][]mihomo.Proxy{"pass": {a}, "block": {b}, "fault": {c}}, evidenceForSurvivors([]Survivor{{Entry: Entry{Label: "pass"}}, {Entry: Entry{Label: "block"}}, {Entry: Entry{Label: "fault"}}}))
 		if len(kept) != 1 || kept[0].Label != "pass" || rep.Dropped["blocked"] != 1 || rep.Dropped["unverified"] != 1 {
 			t.Fatalf("kept=%v report=%+v", kept, rep)
 		}

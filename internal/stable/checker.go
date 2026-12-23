@@ -101,6 +101,8 @@ type DeadCache interface {
 // reload can change. RunOnce reads it once per cycle, so a reload landing
 // mid-cycle configures the next cycle instead of rewriting the running one.
 type CheckerSpec struct {
+	PolicyKey        string
+	ConfigGeneration string
 	// Filterer is the processor this policy was built with. It lives in the
 	// spec so a cycle reads the country deny-set (Denied), the filter chain and
 	// the lookup providers as ONE snapshot: publishing them separately let a
@@ -128,7 +130,11 @@ type CheckerSpec struct {
 // process lifetime. That split is why a reload never restarts the worker: it
 // swaps the spec and the in-flight cycle keeps running to publication.
 type Checker struct {
-	spec atomic.Pointer[CheckerSpec]
+	spec               atomic.Pointer[CheckerSpec]
+	outcomeMu          sync.Mutex
+	epoch              string
+	evaluationSequence uint64
+	policyRevision     uint64
 	// reload wakes Run when Reconfigure lands between cycles, so an Interval
 	// change applies now instead of one full old period later. Capacity 1: a
 	// poke sent during a cycle is drained on the next loop and is then a no-op.
@@ -156,7 +162,26 @@ func NewChecker(
 	logger zerolog.Logger,
 	reporter Reporter,
 ) *Checker {
+	epoch, err := newOutcomeEpoch()
+	if err != nil {
+		panic(err)
+	}
+	return newCheckerWithEpoch(spec, filterer, store, dead, holder, snapshotPath, logger, reporter, epoch)
+}
+
+func newCheckerWithEpoch(
+	spec CheckerSpec,
+	filterer func() Filterer,
+	store Blocklist,
+	dead DeadCache,
+	holder *Holder,
+	snapshotPath string,
+	logger zerolog.Logger,
+	reporter Reporter,
+	epoch string,
+) *Checker {
 	c := &Checker{
+		epoch:        epoch,
 		reload:       make(chan struct{}, 1),
 		store:        store,
 		dead:         dead,
@@ -171,6 +196,7 @@ func NewChecker(
 	if filterer != nil {
 		spec.Filterer = filterer()
 	}
+	spec.ConfigGeneration = c.nextPolicyGeneration()
 	c.spec.Store(&spec)
 
 	return c
@@ -181,27 +207,32 @@ func NewChecker(
 // The processor is part of the spec, so the policy and the processor it was
 // built with are published as one generation.
 func (c *Checker) Reconfigure(spec CheckerSpec, f Filterer) {
+	c.outcomeMu.Lock()
+	cur := c.spec.Load()
+	spec.ConfigGeneration = cur.ConfigGeneration
+	if spec.PolicyKey != cur.PolicyKey {
+		spec.ConfigGeneration = c.nextPolicyGeneration()
+	}
 	spec.Filterer = f
 	c.spec.Store(&spec)
+	c.invalidateOutcomes()
+	c.outcomeMu.Unlock()
 	select {
 	case c.reload <- struct{}{}:
 	default: // a poke is already pending; Run will re-read the spec anyway
 	}
 }
 
-// UseFilterer swaps the processor the next cycle reads while keeping the
-// current policy, for a reload that changed only processor-owned settings
-// (geo sources, resolvers, the cidr allow-list). The copy carries the live
-// policy forward, so the next cycle still reads one generation.
-func (c *Checker) UseFilterer(f Filterer) {
-	for {
-		cur := c.spec.Load()
-		next := *cur
-		next.Filterer = f
-		if c.spec.CompareAndSwap(cur, &next) {
-			return
-		}
-	}
+// UseFilterer changes outcome policy on processor-only reloads, even without a new prober.
+func (c *Checker) UseFilterer(f Filterer, policyKey string) {
+	c.outcomeMu.Lock()
+	defer c.outcomeMu.Unlock()
+	next := *c.spec.Load()
+	next.Filterer = f
+	next.PolicyKey = policyKey
+	next.ConfigGeneration = c.nextPolicyGeneration()
+	c.spec.Store(&next)
+	c.invalidateOutcomes()
 }
 
 // Run blocks: one cycle immediately, then one per interval, until ctx is done.
@@ -228,6 +259,60 @@ func (c *Checker) Run(ctx context.Context) {
 	}
 }
 
+// Preparation owns fetched bodies and discarded entries; neither escapes into the probe phase.
+type evaluationPreparation struct {
+	merged         MergeResult
+	evidence       *gateEvidence
+	probe          []Entry
+	sourceReports  []SourceReport
+	mergedCount    int
+	skipped        int
+	ok             bool
+	fetchedAt      time.Time
+	mergedAt       time.Time
+	deadFilteredAt time.Time
+}
+
+func (c *Checker) prepareEvaluation(ctx context.Context, spec *CheckerSpec) evaluationPreparation {
+	var prepared evaluationPreparation
+	bodies, reports := c.fetchSources(ctx, spec, spec.Filterer)
+	prepared.sourceReports = reports
+	prepared.fetchedAt = time.Now()
+	detachSurvivorEvidence(bodies)
+	merged := Merge(bodies)
+	entries := merged.Entries
+	prepared.mergedCount = len(entries)
+	prepared.evidence = newGateEvidence(entries)
+	prepared.evidence.expectFilters(len(spec.Filters))
+	merged.Entries = nil
+	prepared.merged = merged
+	prepared.mergedAt = time.Now()
+	if len(entries) == 0 {
+		c.logger.Warn().Msg("no entries merged; keeping previous stable list")
+		return prepared
+	}
+	prepared.probe, prepared.skipped, prepared.ok = c.filterDead(entries)
+	prepared.deadFilteredAt = time.Now()
+	return prepared
+}
+
+func (c *Checker) checkCycleStart(ctx context.Context, phase string) error {
+	if err := ctx.Err(); err != nil {
+		c.reportError()
+		return fmt.Errorf("cycle cancelled %s: %w", phase, err)
+	}
+	return nil
+}
+
+func (c *Checker) checkCycleContext(ctx context.Context, phase string) error {
+	if err := ctx.Err(); err != nil {
+		c.logger.Warn().Err(err).Msg("cycle cancelled " + phase + "; keeping previous stable list")
+		c.reportError()
+		return fmt.Errorf("cycle cancelled %s: %w", phase, err)
+	}
+	return nil
+}
+
 // RunOnce executes a single check cycle. The spec is read once, up front: a
 // reload landing mid-cycle must not change the parameters this cycle is already
 // running under, and the processor comes out of that same snapshot, so the
@@ -236,25 +321,20 @@ func (c *Checker) Run(ctx context.Context) {
 // untouched; a probe error (including context cancellation) is returned and
 // aborts the cycle before any cache write.
 func (c *Checker) RunOnce(ctx context.Context) error {
-	start := time.Now()
-	spec := c.spec.Load()
-	svc := spec.Filterer
-	bodies, sourceReports := c.fetchSources(ctx, spec, svc)
-	fetchedAt := time.Now()
-
-	entries := Merge(bodies)
-	mergedAt := time.Now()
-	if len(entries) == 0 {
-		c.logger.Warn().Msg("no entries merged; keeping previous stable list")
-		c.reportError()
-		return nil
+	spec, start, generation := c.beginEvaluation()
+	if err := c.checkCycleStart(ctx, "before fetch"); err != nil {
+		return err
 	}
-
-	probe, skipped, ok := c.filterDead(entries)
-	deadFilteredAt := time.Now()
+	prepared := c.prepareEvaluation(ctx, spec)
+	merged, evidence := prepared.merged, prepared.evidence
+	probe, skipped, ok := prepared.probe, prepared.skipped, prepared.ok
+	sourceReports, mergedCount := prepared.sourceReports, prepared.mergedCount
 	if !ok {
 		c.reportError()
-		return nil
+		return c.finishEvaluation(ctx, spec, start, generation, merged, evidence.finish())
+	}
+	if err := c.checkCycleStart(ctx, "before probe"); err != nil {
+		return err
 	}
 
 	c.logger.Info().Int("nodes", len(probe)).Int("dead_skipped", skipped).
@@ -274,10 +354,8 @@ func (c *Checker) RunOnce(ctx context.Context) error {
 	// same adapters, so this defer is where it is released too.
 	probed := takeProbedAdapters(spec.Prober)
 	defer closeProbed(probed, spec.Prober)
-	if err = ctx.Err(); err != nil {
-		c.logger.Warn().Err(err).Msg("cycle cancelled after probe; keeping previous stable list")
-		c.reportError()
-		return fmt.Errorf("cycle cancelled after probe: %w", err)
+	if err = c.checkCycleContext(ctx, "after probe"); err != nil {
+		return err
 	}
 
 	// Read while it still describes THIS probe: PrecheckAbsent afterwards would
@@ -288,32 +366,34 @@ func (c *Checker) RunOnce(ctx context.Context) error {
 	refusals := refusalReportOf(spec.Prober)
 
 	c.recordDead(probe, res, refusals, precheck)
+	recordProbeEvidence(evidence, spec, probe, res)
 
 	survivors := SelectSurvivors(probe, res, spec.Rounds, spec.MaxFail, spec.MaxAvgMs)
 	selectedAt := time.Now()
-	survivors, filterReports, trace := c.filterAndMeasureEgress(ctx, spec, survivors, sourceReports, probed)
+	survivors, filterReports, trace := c.filterAndMeasureEgress(ctx, spec, survivors, sourceReports, probed, evidence)
 	filteredAt := time.Now()
 	c.pruneCaches()
-	if err = ctx.Err(); err != nil {
-		c.logger.Warn().Err(err).Msg("cycle cancelled during node filters; keeping previous stable list")
-		c.reportError()
-		return fmt.Errorf("cycle cancelled during node filters: %w", err)
+	if err = c.checkCycleContext(ctx, "during node filters"); err != nil {
+		return err
 	}
 	if len(survivors) == 0 {
 		c.logger.Warn().Msg("no survivors; keeping previous stable list")
 		c.reportError()
-		return nil
+		if precheck.State == PrecheckTripped {
+			return nil
+		}
+		return c.finishEvaluation(ctx, spec, start, generation, merged, evidence.finish())
 	}
 
-	publishingAt, publishedAt, err := c.annotateAndPublish(ctx, svc, spec, survivors, len(bodies), len(entries), len(probe), skipped, &trace)
+	publishingAt, publishedAt, err := c.annotateAndPublish(ctx, spec.Filterer, spec, survivors, len(sourceReports), mergedCount, len(probe), skipped, &trace)
 	if err != nil {
 		return err
 	}
 
 	c.observe(CycleReport{
-		SourcesOK:     len(bodies),
+		SourcesOK:     len(sourceReports),
 		SourcesTotal:  len(spec.Sources),
-		Merged:        len(entries),
+		Merged:        mergedCount,
 		DeadSkipped:   skipped,
 		Probed:        len(probe),
 		Kept:          len(survivors),
@@ -324,10 +404,10 @@ func (c *Checker) RunOnce(ctx context.Context) error {
 		KeptCountries: keptCountries(survivors),
 		Duration:      time.Since(start),
 		Phases: CyclePhases{
-			Fetch:      fetchedAt.Sub(start),
-			Merge:      mergedAt.Sub(fetchedAt),
-			DeadFilter: deadFilteredAt.Sub(mergedAt),
-			Probe:      probedAt.Sub(deadFilteredAt),
+			Fetch:      prepared.fetchedAt.Sub(start),
+			Merge:      prepared.mergedAt.Sub(prepared.fetchedAt),
+			DeadFilter: prepared.deadFilteredAt.Sub(prepared.mergedAt),
+			Probe:      probedAt.Sub(prepared.deadFilteredAt),
 			Egress:     filteredAt.Sub(selectedAt),
 			Publish:    publishedAt.Sub(publishingAt),
 		},
@@ -338,7 +418,10 @@ func (c *Checker) RunOnce(ctx context.Context) error {
 		Trace:           trace,
 	})
 
-	return nil
+	if precheck.State == PrecheckTripped {
+		return nil
+	}
+	return c.finishEvaluation(ctx, spec, start, generation, merged, evidence.finish())
 }
 
 // annotateAndPublish is the publish tail of RunOnce, split out as one step so
@@ -367,9 +450,6 @@ func (c *Checker) annotateAndPublish(
 	}
 	trace.Moved = movedCount(ctx, ann, survivors)
 
-	// Only ever len()-ed from here down, which needs the length word alone:
-	// the three pools are already collected, and a full-slice read added here
-	// pins them across the probe (checker_retention_test.go).
 	c.publish(payload, Stats{
 		SourcesOK:    sourcesOK,
 		SourcesTotal: len(spec.Sources),
@@ -661,7 +741,7 @@ func proxiesByLabel(survivors []Survivor, proxies []mihomo.Proxy) map[string][]m
 // unwinding through. A cancelled check is not an exit here at all: the filters
 // test ctx.Err() inside apply and hand their survivors back to the loop below.
 func (c *Checker) filterAndMeasureEgress(
-	ctx context.Context, spec *CheckerSpec, tested []Survivor, sources []SourceReport, probed []mihomo.Proxy,
+	ctx context.Context, spec *CheckerSpec, tested []Survivor, sources []SourceReport, probed []mihomo.Proxy, evidence *gateEvidence,
 ) (kept []Survivor, reports []FilterReport, tr TraceReport) {
 	defer func() { c.countSourceStages(sources, tested, kept) }()
 	kept = tested
@@ -691,7 +771,7 @@ func (c *Checker) filterAndMeasureEgress(
 	reports = make([]FilterReport, 0, len(spec.Filters))
 	for _, f := range spec.Filters {
 		var rep FilterReport
-		kept, rep = f.apply(ctx, kept, byLabel)
+		kept, rep = f.apply(ctx, kept, byLabel, evidence)
 		reports = append(reports, rep)
 	}
 	if !trace {
@@ -767,9 +847,7 @@ func applyTrace(
 	return rep
 }
 
-// fetchSources fetches every configured source concurrently through the
-// preprocess pipeline and returns the successfully-filtered node sets in
-// configuration order, so Merge's first-source-wins dedupe is deterministic.
+// Failed slots stay in configuration order so evidence cannot shift source identity.
 func (c *Checker) fetchSources(
 	ctx context.Context, spec *CheckerSpec, svc Filterer,
 ) ([]SourceBody, []SourceReport) {
@@ -809,13 +887,13 @@ func (c *Checker) fetchSources(
 				req.Body = []byte(src.Body)
 			}
 			nodes, stats, err := svc.FilterNodes(sourceCtx, req)
-			if err != nil {
-				results[i] = result{err: err}
-				return
-			}
 			results[i] = result{
-				body:  SourceBody{Name: src.Name, Nodes: nodes},
+				body:  SourceBody{Name: src.Name, Nodes: nodes, SourceIndex: i, Evidence: stats.Evidence},
 				stats: stats,
+				err:   err,
+			}
+			if err != nil {
+				results[i].body.Nodes = nil
 			}
 		})
 	}
@@ -824,11 +902,11 @@ func (c *Checker) fetchSources(
 	bodies := make([]SourceBody, 0, len(spec.Sources))
 	reports := make([]SourceReport, 0, len(spec.Sources))
 	for i, r := range results {
+		bodies = append(bodies, r.body)
 		if r.err != nil {
 			c.logger.Warn().Str("source", spec.Sources[i].Name).Err(r.err).Msg("source fetch failed")
 			continue
 		}
-		bodies = append(bodies, r.body)
 		reports = append(reports, SourceReport{
 			Name:         spec.Sources[i].Name,
 			Managed:      spec.Sources[i].Managed,

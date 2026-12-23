@@ -228,12 +228,12 @@ func TestFilterNodesHandsTheRequestHWIDToTheLoad(t *testing.T) {
 	t.Cleanup(func() { loadSubscription = original })
 
 	var seen []string
-	loadSubscription = func(_ context.Context, rawURL fetch.SubscriptionURL, hwid string) ([]byte, error) {
+	loadSubscription = func(_ context.Context, rawURL fetch.SubscriptionURL, hwid string) ([]byte, subscription.DecodeEvidence, error) {
 		if rawURL != "https://example.com/sub" {
-			return nil, fmt.Errorf("unexpected url %q", rawURL)
+			return nil, subscription.DecodeEvidence{}, fmt.Errorf("unexpected url %q", rawURL)
 		}
 		seen = append(seen, hwid)
-		return []byte("vless://a@192.0.2.1:443#n1\n"), nil
+		return []byte("vless://a@192.0.2.1:443#n1\n"), subscription.DecodeEvidence{State: subscription.DecodeComplete}, nil
 	}
 
 	for _, hwid := range []string{"abcdef0123456789", ""} {
@@ -269,10 +269,10 @@ func TestFilterNodesFetchBudget(t *testing.T) {
 	body := []byte("vless://a@192.0.2.1:443#n1\n")
 	url := fetch.SubscriptionURL("https://example.com/sub")
 	var deadlines []time.Time
-	loadSubscription = func(ctx context.Context, _ fetch.SubscriptionURL, _ string) ([]byte, error) {
+	loadSubscription = func(ctx context.Context, _ fetch.SubscriptionURL, _ string) ([]byte, subscription.DecodeEvidence, error) {
 		dl, _ := ctx.Deadline()
 		deadlines = append(deadlines, dl)
-		return body, nil
+		return body, subscription.DecodeEvidence{State: subscription.DecodeComplete}, nil
 	}
 
 	svc := newInlineProcessor()

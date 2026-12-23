@@ -14,6 +14,7 @@ import (
 
 	"domains.lst/sub-preprocessor/internal/config"
 	"domains.lst/sub-preprocessor/internal/metrics"
+	"domains.lst/sub-preprocessor/internal/sourceoutcome"
 	"domains.lst/sub-preprocessor/internal/stable"
 )
 
@@ -71,6 +72,55 @@ func TestStartMetricsServesAfterBind(t *testing.T) {
 	if !strings.Contains(string(body), "stable_cycles_total") {
 		t.Fatalf("scrape did not render the metric set: %q", body)
 	}
+}
+
+func TestMetricsListenerSourceOutcomeRoute(t *testing.T) {
+	t.Parallel()
+	m := metrics.New()
+	srv, err := startMetrics(t.Context(), "127.0.0.1:0", m, zerolog.Nop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	client := &http.Client{Timeout: metricsProbeTimeout}
+	request := func(method, path string, status int) *http.Response {
+		t.Helper()
+		req, requestErr := http.NewRequestWithContext(t.Context(), method, "http://"+srv.Addr+path, nil)
+		if requestErr != nil {
+			t.Fatal(requestErr)
+		}
+		resp, requestErr := client.Do(req)
+		if requestErr != nil {
+			t.Fatal(requestErr)
+		}
+		t.Cleanup(func() { resp.Body.Close() })
+		if resp.StatusCode != status {
+			t.Fatalf("%s %s: status %d, want %d", method, path, resp.StatusCode, status)
+		}
+		return resp
+	}
+	request(http.MethodGet, "/source-outcomes", http.StatusServiceUnavailable)
+	resp := request(http.MethodPost, "/source-outcomes", http.StatusMethodNotAllowed)
+	if resp.Header.Get("Allow") != "GET" {
+		t.Fatal("missing Allow header")
+	}
+	m.ObserveOutcomes(&sourceoutcome.Snapshot{
+		SchemaVersion: sourceoutcome.SchemaVersion, Generation: "cycle", ConfigGeneration: "policy",
+		StartedAt: time.Unix(1700000000, 0).UTC(), CompletedAt: time.Unix(1700000060, 0).UTC(),
+		Complete: true, Sources: []sourceoutcome.SourceOutcome{},
+	})
+	resp = request(http.MethodGet, "/source-outcomes", http.StatusOK)
+	if resp.Header.Get("Cache-Control") != "no-store" || resp.ContentLength <= 0 {
+		t.Fatalf("invalid headers: %v", resp.Header)
+	}
+	snapshot, err := sourceoutcome.Decode(resp.Body)
+	if err != nil || snapshot.Generation != "cycle" {
+		t.Fatalf("snapshot=%+v, error=%v", snapshot, err)
+	}
+	request(http.MethodGet, "/source-outcomes/other", http.StatusNotFound)
+	request(http.MethodGet, "/metrics", http.StatusOK)
+	m.InvalidateOutcomes()
+	request(http.MethodGet, "/source-outcomes", http.StatusServiceUnavailable)
 }
 
 // TestRestoreStableList pins the startup half of snapshot persistence: with a

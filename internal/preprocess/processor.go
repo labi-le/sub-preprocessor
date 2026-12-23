@@ -45,7 +45,7 @@ const (
 
 // loadSubscription is a var so a test can drive the URL path without a network
 // fetch, the same seam geofeed and cidrset keep over fetch.BytesWithType.
-var loadSubscription = subscription.Load
+var loadSubscription = subscription.LoadForParsing
 
 type Options struct {
 	GeofeedSources      []geofeed.Source
@@ -225,6 +225,7 @@ type cidrStore struct {
 // identity on purpose: it counts URI-shaped input lines the parser refused, so
 // they never became nodes and were never in Total.
 type Stats struct {
+	Evidence     SourceEvidence
 	Total        int
 	Kept         int
 	DNSDrop      int
@@ -252,11 +253,13 @@ type PipelineContext struct {
 	// — a chain naming only dbip leaves the geofeed out — and never asn or
 	// cloudflare, which are not local tables, so the verdict and the published
 	// [GEO:xx] tag agree on everything but those two; see countryChain.
-	Lookup   geofeed.CountryLookup
-	Allowed  filter.CountrySet
-	Denied   filter.CountrySet
-	Resolved map[string][]netip.Addr
-	Stats    *Stats
+	Lookup        geofeed.CountryLookup
+	Allowed       filter.CountrySet
+	Denied        filter.CountrySet
+	Resolved      map[string][]netip.Addr
+	Stats         *Stats
+	Evidence      *SourceEvidence
+	UnverifiedIPs map[netip.Addr]struct{}
 	// Scratch is a per-request buffer reused across nodes so filters can
 	// compact IPs in place without dirtying the cached Resolved slices.
 	Scratch []netip.Addr
@@ -271,8 +274,9 @@ type PipelineContext struct {
 // describe that same address, or the published node contradicts the filter
 // that kept it.
 type NodeResult struct {
-	Raw string
-	IP  netip.Addr
+	Raw      string
+	IP       netip.Addr
+	Verified bool
 }
 
 // sliceSink collects survivors for a caller that annotates later. arena packs
@@ -285,8 +289,8 @@ type sliceSink struct {
 	byteBound int
 }
 
-func (s *sliceSink) emit(node subscription.Node, ip netip.Addr) {
-	s.nodes = append(s.nodes, NodeResult{Raw: s.intern(node.Raw), IP: ip})
+func (s *sliceSink) emit(node subscription.Node, ip netip.Addr, verified bool) {
+	s.nodes = append(s.nodes, NodeResult{Raw: s.intern(node.Raw), IP: ip, Verified: verified})
 }
 
 // intern copies line into the arena and returns a view over the copy:
@@ -590,8 +594,9 @@ func (p *Processor) FilterNodes(ctx context.Context, req FilterRequest) ([]NodeR
 	}
 
 	var body []byte
+	var decoded subscription.DecodeEvidence
 	if len(req.Body) > 0 {
-		body = subscription.Normalize(req.Body)
+		body, decoded = subscription.NormalizeForParsing(req.Body)
 	} else {
 		// Sixteen sources fetch concurrently, so an unresponsive one must fail
 		// fast on fetch.timeout instead of holding its slot for the cycle. A
@@ -603,14 +608,21 @@ func (p *Processor) FilterNodes(ctx context.Context, req FilterRequest) ([]NodeR
 			fetchCtx, cancelFetch = context.WithTimeout(ctx, p.fetchTimeout)
 			defer cancelFetch()
 		}
-		loaded, errLoad := loadSubscription(fetchCtx, req.SubscriptionURL, req.HWID)
+		loaded, evidence, errLoad := loadSubscription(fetchCtx, req.SubscriptionURL, req.HWID)
 		if errLoad != nil {
-			return nil, Stats{}, fmt.Errorf("load subscription: %w", errLoad)
+			return nil, Stats{Evidence: SourceEvidence{Unknown: 1}}, fmt.Errorf("load subscription: %w", errLoad)
 		}
-		body = loaded
+		body, decoded = loaded, evidence
 	}
 
-	stats := Stats{}
+	stats := Stats{Evidence: sourceEvidence(decoded)}
+	if err := ctx.Err(); err != nil {
+		stats.Evidence.unknown()
+		return nil, stats, fmt.Errorf("preprocess cancelled: %w", err)
+	}
+	if stats.Evidence.Empty {
+		return nil, stats, nil
+	}
 
 	resolved := p.resolver.GetResolvedMap()
 	defer p.resolver.PutResolvedMap(resolved)
@@ -623,9 +635,11 @@ func (p *Processor) FilterNodes(ctx context.Context, req FilterRequest) ([]NodeR
 		Denied:   req.DeniedCountries,
 		Resolved: resolved,
 		Stats:    &stats,
+		Evidence: &stats.Evidence,
 	}
 
 	if err := p.processBody(ctx, body, pctx); err != nil {
+		stats.Evidence.unknown()
 		return nil, stats, err
 	}
 
@@ -692,7 +706,7 @@ func (p *Processor) processBody(ctx context.Context, body []byte, pctx *Pipeline
 	// The same count bounds the survivor BYTES: node lines are disjoint slices
 	// of the body, and none of them holds one of its separators.
 	pctx.sink.reserve(min(lines, maxNodeHint), len(body)-lines+1)
-	pctx.Stats.Unsupported += subscription.Parse(body, func(node subscription.Node) bool {
+	unsupported := subscription.Parse(body, func(node subscription.Node) bool {
 		select {
 		case <-ctx.Done():
 			return false
@@ -701,6 +715,12 @@ func (p *Processor) processBody(ctx context.Context, body []byte, pctx *Pipeline
 		p.processNode(ctx, node, pctx)
 		return true
 	})
+	pctx.Stats.Unsupported += unsupported
+	if unsupported > 0 && pctx.Evidence != nil {
+		pctx.Evidence.Unknown += unsupported
+		pctx.Evidence.Complete = false
+		pctx.Evidence.Empty = false
+	}
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("preprocess cancelled: %w", err)
 	}
@@ -799,18 +819,22 @@ func (p *Processor) processNode(ctx context.Context, node subscription.Node, pct
 	// Counted only past the gate: booked first, a cancelled node would sit in
 	// Total with no drop reason to balance it (Kept + drops == Total).
 	pctx.Stats.Total++
+	clear(pctx.UnverifiedIPs)
 	if p.blocklist != nil && p.blocklist.Blocked(node.Server) {
 		pctx.Stats.GeoBlockDrop++
+		pctx.Evidence.unknown()
 		return
 	}
 
 	cached, supported := p.resolveNode(ctx, node.Server, pctx)
 	if !supported {
 		pctx.Stats.IPv6Drop++
+		pctx.Evidence.rejected()
 		return
 	}
 	if len(cached) == 0 {
 		pctx.Stats.DNSDrop++
+		pctx.Evidence.unknown()
 		return
 	}
 	// Hand filters a scratch copy: they compact in place, and the cached
@@ -821,11 +845,21 @@ func (p *Processor) processNode(ctx context.Context, node subscription.Node, pct
 	for _, f := range p.filters {
 		ips = f.Process(ctx, ips, pctx)
 		if len(ips) == 0 {
+			if len(pctx.UnverifiedIPs) != 0 || ctx.Err() != nil {
+				pctx.Evidence.unknown()
+			} else {
+				pctx.Evidence.rejected()
+			}
 			return
 		}
 	}
 
-	pctx.sink.emit(node, ips[0])
+	_, uncertain := pctx.UnverifiedIPs[ips[0]]
+	verified := !uncertain && ctx.Err() == nil
+	if !verified {
+		pctx.Evidence.unknown()
+	}
+	pctx.sink.emit(node, ips[0], verified)
 	pctx.Stats.Kept++
 }
 

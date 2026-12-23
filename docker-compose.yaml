@@ -74,13 +74,13 @@ services:
       # Explicit because the default is invisible when wrong, like CRAWL_STATE:
       # the census must sit on the writable config mount so it survives restarts.
       - GITHUB_CENSUS=/config/.crawler-census.bin
-      # Source probation: a managed URL source with zero published nodes for
-      # CRAWL_PROBATION (default 6) consecutive published service cycles is
-      # dropped from private.yaml and dead-stamped for CRAWL_DEAD_TTL so the next
-      # cycle does not re-mint it. The crawler reads stable_source_published_nodes
-      # from CRAWL_OUTCOMES (default http://sub-preprocessor:9090/metrics); both
-      # keys run at their compiled-in defaults here and apply to Telegram and
-      # GitHub managed sources alike.
+      # Keep new withdrawals and reserve admissions paused during rollout.
+      - CRAWL_PROBATION=0
+      - CRAWL_TRIAL_BUDGET=0
+      - CRAWL_RESERVE_INTERVAL=24h
+      - CRAWL_TRIAL_MAX_CONCURRENT=2
+      - CRAWL_TRIAL_LEASE=3h
+      - CRAWL_OUTCOMES=http://sub-preprocessor:9090/source-outcomes
       # Enables the control surface the port above publishes: GET /metrics,
       # GET /healthz, POST /crawl.
       - CRAWL_HTTP=:9092

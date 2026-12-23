@@ -106,7 +106,9 @@ type Input struct {
 	Census     *Census
 	Productive []string
 	Known      map[string]bool
-	Cursor     Cursor
+	// Serial invocation lets callers record provenance without worker synchronization.
+	Exclude func(rawURL, repo string) bool
+	Cursor  Cursor
 }
 
 // Result is what the pass found and accepted. Cursor continues the walk where
@@ -461,6 +463,9 @@ func (p *pass) probe() {
 	for ri, rw := range p.admitted {
 		rw.outs = make([]probeOutcome, len(rw.paths))
 		for ci := range rw.paths {
+			if p.in.Exclude != nil && p.in.Exclude(RawURL(rw.full, rw.branch, rw.paths[ci].Path), rw.full) {
+				continue
+			}
 			jobs = append(jobs, probeJob{repo: ri, cand: ci})
 		}
 	}

@@ -38,6 +38,21 @@
         "multi": false,
         "current": {},
         "sort": 1
+      },
+      {
+        "name": "crawler_job",
+        "label": "Crawler",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "query": "label_values(stable_crawl_source_state_timestamp_seconds, job)",
+        "refresh": 1,
+        "includeAll": false,
+        "multi": false,
+        "current": {},
+        "sort": 1
       }
     ]
   },
@@ -3262,7 +3277,370 @@
           "legendFormat": "withdrawn/h"
         }
       ],
-      "description": "Managed sources probation withdrew per hour: dropped from private.yaml and dead-stamped after CRAWL_PROBATION consecutive published service cycles with zero published nodes. A rise means sources that yield no node surviving the probe and every through-node filter are leaving the corpus."
+      "description": "Historical committed probation withdrawals per hour, not the current reserve population. The counter retains its original identity across the lifecycle change; read the lifecycle gauges for active, reserved and trial counts."
+    },
+    {
+      "id": 160,
+      "type": "row",
+      "title": "Source reserve and shared evidence",
+      "collapsed": false,
+      "panels": [],
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 172
+      }
+    },
+    {
+      "id": 40,
+      "type": "timeseries",
+      "title": "Durable source lifecycle",
+      "description": "Last durably loaded or committed state, not a proposed transition. Pending overlaps active/reserved/trial; do not add it to the lifecycle total. Missing means unknown, not zero.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 173
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "No data",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 5,
+            "lineWidth": 2,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "stable_crawl_source_lifecycle_sources{job=\"$crawler_job\"}",
+          "legendFormat": "{{state}} \u00b7 {{instance}}"
+        }
+      ]
+    },
+    {
+      "id": 41,
+      "type": "timeseries",
+      "title": "Pending transitions",
+      "description": "Durably recorded intents awaiting completion. This count overlaps lifecycle states; it is not a fourth state. Missing means unknown.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 173
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "No data",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 5,
+            "lineWidth": 2,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "stable_crawl_source_transitions_pending{job=\"$crawler_job\"}",
+          "legendFormat": "pending \u00b7 {{instance}}"
+        }
+      ]
+    },
+    {
+      "id": 42,
+      "type": "timeseries",
+      "title": "Lifecycle observation age",
+      "description": "Age of the last durable state observation. A failed state load or persist does not refresh it. This is not worker evaluation age. Missing means no durable observation is available.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 181
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "noValue": "No data",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 5,
+            "lineWidth": 2,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "time() - stable_crawl_source_state_timestamp_seconds{job=\"$crawler_job\"}",
+          "legendFormat": "state age \u00b7 {{instance}}"
+        }
+      ]
+    },
+    {
+      "id": 43,
+      "type": "timeseries",
+      "title": "Source evaluation age",
+      "description": "Age since the worker completed source evaluation, independently of subscription publication success. Absent while the outcome holder is invalid or uninitialized. Does not replace last-success time.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 181
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "noValue": "No data",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 5,
+            "lineWidth": 2,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "time() - stable_source_outcome_completed_timestamp_seconds{job=\"$job\"}",
+          "legendFormat": "evaluation age \u00b7 {{instance}}"
+        }
+      ]
+    },
+    {
+      "id": 44,
+      "type": "timeseries",
+      "title": "Shared useful connections by source",
+      "description": "Each source gets credit for useful connections it supplied, including shared connections. Do not sum these as unique output nodes. Useful may coexist with incomplete evidence. Exclusive source funnel and Published attribution remain unchanged.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 189
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "No data",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 5,
+            "lineWidth": 2,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "stable_source_shared_useful_nodes{job=\"$job\"}",
+          "legendFormat": "{{source}} \u00b7 {{feed}} \u00b7 {{owner}}"
+        }
+      ]
+    },
+    {
+      "id": 45,
+      "type": "timeseries",
+      "title": "Evidence completeness by source",
+      "description": "1 means complete evidence for every descriptor in the source label tuple; 0 means incomplete, not useless. Missing is unknown, not complete or zero. Read alongside outcome state and evaluation age.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 197
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "No data",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 5,
+            "lineWidth": 2,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "stable_source_evidence_complete{job=\"$job\"}",
+          "legendFormat": "{{source}} \u00b7 {{feed}} \u00b7 {{owner}}"
+        }
+      ]
+    },
+    {
+      "id": 46,
+      "type": "timeseries",
+      "title": "Source evidence state",
+      "description": "Only the active one-hot state is drawn: unknown, useful, or zero. Zero is a conclusive zero-usefulness outcome; unknown is not zero. Useful can have incomplete evidence. All states are absent while the outcome holder is invalid or uninitialized.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 205
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "No data",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 5,
+            "lineWidth": 2,
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "stable_source_outcome_state{job=\"$job\"} == 1",
+          "legendFormat": "{{source}} \u00b7 {{feed}} \u00b7 {{owner}} \u00b7 {{state}}"
+        }
+      ]
     }
   ]
 }

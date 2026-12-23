@@ -46,16 +46,16 @@ const (
 	portBase = 10
 )
 
-// maybeXrayJSON converts body when it is an Xray config document. Normalize
-// calls it BEFORE its "://" fast path on purpose: real configs carry DoH server
-// URLs and an observatory probe destination, so 4 of the 5 JSON bodies measured
-// contain "://" and would take that path and never be converted.
-func maybeXrayJSON(body []byte) ([]byte, bool) {
+// JSON must precede the URI fast path: config fields can contain DoH URLs.
+func maybeXrayJSONEvidence(body []byte, evidence *DecodeEvidence) ([]byte, bool) {
+	if evidence != nil {
+		*evidence = DecodeEvidence{State: DecodeInvalid, Unknown: 1}
+	}
 	if len(body) == 0 || (body[0] != '[' && body[0] != '{') {
 		return nil, false
 	}
 
-	return convertXrayJSON(body)
+	return convertXrayJSONEvidence(body, evidence)
 }
 
 type xrayUser struct {
@@ -124,26 +124,29 @@ type xrayConfig struct {
 	Outbounds []xrayOutbound `json:"outbounds"`
 }
 
-// convertXrayJSON renders the vless outbounds of an Xray config document as
-// newline-joined share links. The second return reports whether anything was
-// converted; on false the caller keeps the original body, so a JSON document
-// that is not an Xray config (or carries no vless outbound) still reaches the
-// existing parsing path unchanged.
-func convertXrayJSON(body []byte) ([]byte, bool) {
+// No converted links preserves the legacy body, even for a conclusive empty.
+func convertXrayJSONEvidence(body []byte, evidence *DecodeEvidence) ([]byte, bool) {
 	configs, ok := decodeXrayConfigs(body)
 	if !ok {
 		return nil, false
 	}
 
+	unknown := 0
 	var out []byte
 	written := 0
 	pending := convertibleOutbounds(configs)
 	for i := range configs {
+		if evidence != nil && configs[i].Outbounds == nil {
+			unknown++
+		}
 		for j := range configs[i].Outbounds {
 			if written >= maxJSONOutbounds {
+				unknown++
 				break
 			}
-			link, linkOK := appendOutboundShareLink(out, &configs[i].Outbounds[j], configs[i].Remarks)
+			ob := &configs[i].Outbounds[j]
+			link, linkOK := appendOutboundShareLink(out, ob, configs[i].Remarks)
+			unknown += outboundUnknown(ob, linkOK, evidence != nil)
 			if !linkOK {
 				continue
 			}
@@ -162,11 +165,46 @@ func convertXrayJSON(body []byte) ([]byte, bool) {
 			}
 		}
 	}
+	finishXrayEvidence(evidence, unknown, written)
 	if written == 0 {
 		return nil, false
 	}
 
 	return out[:len(out)-1], true
+}
+
+func outboundUnknown(ob *xrayOutbound, converted, tracked bool) int {
+	if !tracked {
+		return 0
+	}
+	if !converted {
+		if !nonProxyOutbound(ob.Protocol) {
+			return 1
+		}
+		return 0
+	}
+	if strings.EqualFold(ob.Protocol, "vless") &&
+		(len(ob.Settings.VNext) > 1 || len(ob.Settings.VNext[0].Users) > 1) {
+		return 1
+	}
+	return 0
+}
+
+func finishXrayEvidence(evidence *DecodeEvidence, unknown, written int) {
+	if evidence == nil {
+		return
+	}
+	*evidence = DecodeEvidence{State: DecodeComplete, Unknown: unknown}
+	if unknown > 0 {
+		evidence.State = DecodeIncomplete
+	} else if written == 0 {
+		evidence.State = DecodeEmpty
+	}
+}
+
+func nonProxyOutbound(protocol string) bool {
+	return strings.EqualFold(protocol, "direct") || strings.EqualFold(protocol, "freedom") ||
+		strings.EqualFold(protocol, "block") || strings.EqualFold(protocol, "blackhole")
 }
 
 // xrayReservation sizes the single Grow after the first link: one link per
@@ -299,11 +337,7 @@ func isHysteria2(ob *xrayOutbound) bool {
 	return false
 }
 
-// decodeXrayConfigs accepts both shapes seen in the wild: a single config
-// object, and the array of configs a panel serves when it publishes several
-// servers at once. Its only caller, maybeXrayJSON, has already guaranteed
-// body[0] is '[' or '{' (xray.go:46-47), so the object vs array distinction is
-// the whole decision and there is no fall-through case to reach.
+// The normalization seam guarantees an object or array prefix.
 func decodeXrayConfigs(body []byte) ([]xrayConfig, bool) {
 	if body[0] == '[' {
 		var many []xrayConfig

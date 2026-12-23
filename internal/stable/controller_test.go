@@ -165,7 +165,7 @@ func TestUseFiltererKeepsPolicy(t *testing.T) {
 	}
 	before := ctl.checker.spec.Load()
 
-	ctl.checker.UseFilterer(stubFilterer{tag: "second"})
+	ctl.checker.UseFilterer(stubFilterer{tag: "second"}, "second-policy")
 	after := ctl.checker.spec.Load()
 
 	if after == before {

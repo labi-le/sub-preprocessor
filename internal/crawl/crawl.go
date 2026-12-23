@@ -75,12 +75,15 @@ type Options struct {
 	CuratedPaths []string // YAML files of hand-written sources (CRAWL_CURATED), read for names the mint must avoid — never crawled
 	Pages        int      // t.me/s pages (~20 msgs each) to walk back per configured seed channel
 	Prune        bool     // drop managed sources proven no longer live
-	// OutcomesURL is the service metrics endpoint probation reads; empty or a
-	// non-positive Probation keeps withdrawal off.
-	OutcomesURL string
-	Probation   int
-	MaxDepth    int // repost-recursion depth; 0 = only seed channels (no recursion)
-	MaxChannels int // cap on discovered (non-seed) channels per cycle; 0 = defaultMaxDiscovered
+	// Probation zero pauses new withdrawals, not outstanding trial cleanup.
+	OutcomesURL        string
+	Probation          int
+	ReserveInterval    time.Duration // delay before another reserve trial becomes eligible
+	TrialMaxConcurrent int           // includes pending admissions and unfinalized trial removals
+	TrialBudget        int           // new admissions per cycle; zero disables admission, not cleanup
+	TrialLease         time.Duration // fixed normal-worker evaluation window per attempt
+	MaxDepth           int           // repost-recursion depth; 0 = only seed channels (no recursion)
+	MaxChannels        int           // cap on discovered (non-seed) channels per cycle; 0 = defaultMaxDiscovered
 	// DeadTTL is how long a URL judged DEFINITIVELY not live (gone status or
 	// origin-advertised expiry) is remembered and not fetched again on the
 	// discovery path. The zero value disables the memory outright — no
@@ -106,18 +109,18 @@ type Options struct {
 }
 
 type source struct {
-	Name string `yaml:"name"`
-	URL  string `yaml:"url,omitempty"`
-	Body string `yaml:"body,omitempty"`
+	Name string `yaml:"name" json:"Name"`
+	URL  string `yaml:"url,omitempty" json:"URL"`
+	Body string `yaml:"body,omitempty" json:"Body"`
 	// Feed is the channel slug the entry was minted from, carried as data
 	// because a name cannot be parsed back into slug plus discriminator: the
 	// slug may itself end in a dash-separated digit run (channelSlug folds "_"
 	// to "-", so free_vpn_2026 becomes free-vpn-2026).
-	Feed string `yaml:"feed,omitempty"`
+	Feed string `yaml:"feed,omitempty" json:"Feed"`
 	// Managed is the whole of the crawler's write authority over an entry.
 	// Absent means hand-added and sheltered, so an operator who forgets the
 	// field is safe by default; omitempty is what keeps it out of their entry.
-	Managed bool `yaml:"managed,omitempty"`
+	Managed bool `yaml:"managed,omitempty" json:"Managed"`
 	// HWID mirrors config.SubscriptionSource.HWID and is never authored by
 	// the crawler, which has no source of one: the shelter re-emits a
 	// hand-added entry verbatim and the mint carries prev's value, so an
@@ -125,7 +128,7 @@ type source struct {
 	// cycle rewrites private.yaml in full from this struct, so a field missing
 	// here is stripped off the file, reverting the source to the placeholder
 	// the panel serves without the header.
-	HWID string `yaml:"hwid,omitempty"`
+	HWID string `yaml:"hwid,omitempty" json:"HWID"`
 }
 
 type privateFile struct {
@@ -150,8 +153,9 @@ type Crawler struct {
 	// that source would see, and the worker sends the hwid (checker.go), so
 	// judging a hwid-carrying managed entry without it reads a device-limited
 	// panel's placeholder as nodeless.
-	classifyFn func(ctx context.Context, client *http.Client, u fetch.SubscriptionURL, hwid string) (classify.Result, error)
-	logger     zerolog.Logger
+	classifyFn     func(ctx context.Context, client *http.Client, u fetch.SubscriptionURL, hwid string) (classify.Result, error)
+	logger         zerolog.Logger
+	lifecycleFault func(string) error
 	// running serializes crawl cycles: a triggered cycle and a scheduled tick
 	// never overlap. TryLock lets a scheduled tick (or HTTP trigger) skip
 	// cleanly when a cycle is already in flight instead of queueing behind it.
@@ -195,9 +199,28 @@ func (f httpFetcher) page(ctx context.Context, u string) (string, error) {
 	return string(b), nil
 }
 
-func New(opts Options, logger zerolog.Logger) *Crawler {
+func (o Options) ValidateReserve() error {
+	if o.ReserveInterval <= 0 {
+		return errors.New("CRAWL_RESERVE_INTERVAL must be a positive duration")
+	}
+	if o.TrialLease <= 0 {
+		return errors.New("CRAWL_TRIAL_LEASE must be a positive duration")
+	}
+	if o.TrialBudget < 0 {
+		return errors.New("CRAWL_TRIAL_BUDGET must be non-negative")
+	}
+	if o.TrialMaxConcurrent < 0 || (o.TrialBudget > 0 && o.TrialMaxConcurrent == 0) {
+		return errors.New("CRAWL_TRIAL_MAX_CONCURRENT must be non-negative and positive when CRAWL_TRIAL_BUDGET is positive")
+	}
+	return nil
+}
+
+func New(opts Options, logger zerolog.Logger) (*Crawler, error) {
+	if err := opts.ValidateReserve(); err != nil {
+		return nil, err
+	}
 	client := fetch.NewUnrestrictedHTTPClient()
-	return &Crawler{opts: opts, client: httpFetcher{client: client}, httpClient: client, classifyFn: classify.URLWithHWID, logger: logger}
+	return &Crawler{opts: opts, client: httpFetcher{client: client}, httpClient: client, classifyFn: classify.URLWithHWID, logger: logger}, nil
 }
 
 // Run executes a cycle immediately, then every interval until ctx is done.
@@ -362,7 +385,8 @@ func nextDaily(now time.Time, hour, minute int) time.Time {
 // the two loads. ok is false when the cycle must stop.
 func (c *Crawler) loadCycle() (pf privateFile, st state, ok bool) {
 	var err error
-	pf, _, err = loadPrivate(c.opts.PrivatePath)
+	var existed bool
+	pf, existed, err = loadPrivate(c.opts.PrivatePath)
 	if err != nil {
 		c.logger.Error().Err(err).Str("path", c.opts.PrivatePath).Msg("read private.yaml failed")
 		return privateFile{}, state{}, false
@@ -372,10 +396,28 @@ func (c *Crawler) loadCycle() (pf privateFile, st state, ok bool) {
 	// URL sources, which is what st.Managed remembers, so a file holding only
 	// hand-added entries is as empty a corpus as a missing one.
 	st = loadState(c.opts.StatePath, c.logger)
-	if managedCount(pf) == 0 && len(st.Managed) > 0 {
-		c.logger.Error().Int("managed", len(st.Managed)).Str("path", c.opts.PrivatePath).
-			Msg("private.yaml holds no managed sources while state remembers a managed corpus; refusing the cycle rather than rewriting the corpus from this cycle's discoveries — restore the file, or delete the crawler state to rebuild the corpus from scratch")
+	if c.opts.StatePath != "" && !st.loadFailed && !st.dirty && st.SchemaVersion == lifecycleSchemaVersion {
+		st.observeReserve(time.Now())
+	}
+	own := ownershipSnapshot{Private: pf}
+	if st.SchemaVersion != 0 || len(st.Managed) > 0 {
+		var ownershipErr error
+		own, ownershipErr = readOwnership(c.opts.PrivatePath, c.opts.CuratedPaths)
+		if ownershipErr != nil {
+			c.logger.Error().Msg("source ownership unreadable; refusing cycle to preserve the remembered corpus")
+			return privateFile{}, st, false
+		}
+		pf = own.Private
+	}
+	if unexplainedEmptyOwnedCorpus(own, &st) {
+		c.logger.Error().Int("managed", len(st.Managed)).Msg("unexplained empty managed corpus; restore coordinated state and source backups")
 		return privateFile{}, st, false
+	}
+	if !existed && !st.loadFailed && len(st.Sources) == 0 && len(st.Managed) == 0 && c.opts.StatePath != "" {
+		pf.Subscriptions.Sources = []source{}
+		if err = writePrivate(c.opts.PrivatePath, pf); err != nil {
+			return privateFile{}, st, false
+		}
 	}
 	return pf, st, true
 }
@@ -386,9 +428,86 @@ func (c *Crawler) loadCycle() (pf privateFile, st state, ok bool) {
 // to delete a large slice of the corpus at once (see recheckResult.dark and
 // allowShrink).
 func (c *Crawler) RunOnce(ctx context.Context) {
+	if err := withSourceWriteLock(ctx, c.opts.StatePath, func() error {
+		c.runOnceLocked(ctx)
+		return nil
+	}); err != nil {
+		c.logger.Error().Err(err).Msg("source writer lock failed")
+	}
+}
+
+func (c *Crawler) prepareLifecycleCycle(ctx context.Context, st *state, pf privateFile) (privateFile, int, bool) {
+	if err := st.migrateLifecycle(pf, time.Now()); err != nil {
+		c.logger.Error().Err(err).Msg("lifecycle migration failed")
+		return pf, 0, false
+	}
+	if err := c.persistLifecycle(st); err != nil {
+		c.logger.Error().Err(err).Msg("lifecycle migration save failed")
+		return pf, 0, false
+	}
+	var pendingActiveRemovals []string
+	for id, record := range st.Sources {
+		if record.Pending != nil && record.Pending.From == sourceActive && !record.Pending.WantPresent {
+			pendingActiveRemovals = append(pendingActiveRemovals, id)
+		}
+	}
+	if err := c.expireAndReconcile(ctx, st, time.Now()); err != nil {
+		c.logger.Error().Err(err).Msg("early source reconciliation failed")
+		return pf, 0, false
+	}
+	replayed := 0
+	for _, id := range pendingActiveRemovals {
+		if record := st.Sources[id]; record.Lifecycle == sourceReserved && record.Pending == nil {
+			replayed++
+		}
+	}
+	current, _, err := loadPrivate(c.opts.PrivatePath)
+	return current, replayed, err == nil
+}
+
+func (c *Crawler) appendInlineHarvest(next []source, inline []string) ([]source, int) {
+	src, count, ok := c.buildInlineSource(inline)
+	if !ok {
+		return next, 0
+	}
+	// A hand-added entry is never renamed; a duplicate would reject every write.
+	if slices.ContainsFunc(next, func(e source) bool { return e.Name == src.Name }) {
+		c.logger.Warn().Str("source", src.Name).
+			Msg("a hand-added entry holds the inline aggregate's name; skipping the inline harvest rather than writing a duplicate")
+		return next, 0
+	}
+	return append(next, src), count
+}
+
+func (c *Crawler) recordCycleLiveness(st *state, pf privateFile, rr *recheckResult, live map[string]origin, discDead []string, dark bool) {
+	if dark {
+		c.logger.Error().Int("rechecked", rr.checked).
+			Msg("cycle discovered no subscription and revived none; treating as crawler-side fault, pruning nothing and advancing no retirement streak")
+		return
+	}
+	c.rememberVerdicts(st, discDead, rr.dead, live)
+	active := make(map[string]bool, len(rr.managedURL))
+	for u := range rr.managedURL {
+		active[u] = true
+	}
+	excludeCurrentTrials(active, pf.Subscriptions.Sources, st)
+	rr.stale = c.trackLiveness(st, active, live)
+}
+
+func (c *Crawler) runOnceLocked(ctx context.Context) {
 	pf, st, ready := c.loadCycle()
 	if !ready {
 		return
+	}
+
+	replayedRemovals := 0
+	lifecycle := c.opts.StatePath != "" && !st.loadFailed
+	if lifecycle {
+		var lifecycleReady bool
+		pf, replayedRemovals, lifecycleReady = c.prepareLifecycleCycle(ctx, &st, pf)
+		if !lifecycleReady {
+			return
+		}
 	}
 
 	// Discover live subscription URLs by scanning the channel repost graph,
@@ -432,14 +551,8 @@ func (c *Crawler) RunOnce(ctx context.Context) {
 	// A dark cycle is a crawler-side fault (see dark): its not-live answers
 	// are no evidence about any source, so it records and clears nothing —
 	// the same reasoning that stops it pruning.
-	if dark {
-		c.logger.Error().Int("rechecked", rr.checked).
-			Msg("cycle discovered no subscription and revived none; treating as crawler-side fault, pruning nothing and advancing no retirement streak")
-	} else {
-		c.rememberVerdicts(&st, discDead, rr.dead, live)
-		rr.stale = c.trackLiveness(&st, rr.managedURL, live)
-	}
-	prune := c.opts.Prune && !dark
+	c.recordCycleLiveness(&st, pf, &rr, live, discDead, dark)
+	prune := c.opts.Prune && !dark && !st.loadFailed
 	// A cycle takes minutes to hours; re-load private.yaml so the merge sees
 	// concurrent hand edits instead of clobbering them with a stale snapshot.
 	pf, _, err := loadPrivate(c.opts.PrivatePath)
@@ -453,32 +566,31 @@ func (c *Crawler) RunOnce(ctx context.Context) {
 	// names, or deleted outright — must not be rebuilt from this cycle's
 	// discoveries. A vanished file reads as empty, so one content test covers
 	// both shapes.
-	before := managedCount(pf)
-	if before == 0 && len(st.Managed) > 0 {
-		c.logger.Error().Int("managed", len(st.Managed)).Str("path", c.opts.PrivatePath).
-			Msg("private.yaml holds no managed sources while state remembers a managed corpus; refusing the cycle rather than rewriting the corpus from this cycle's discoveries — restore the file, or delete the crawler state to rebuild the corpus from scratch")
+	if unexplainedEmptyCorpus(pf, &st) {
+		c.logger.Error().Int("managed", len(st.Managed)).Msg("unexplained empty managed corpus; restore coordinated state and source backups")
 		return
 	}
 	// The deny list is read alongside the merge, not at cycle start, for the
 	// same reason private.yaml is re-read here: an operator broadening the
 	// curated set expects the withholding to apply to the write it races.
 	denied := curatedURLs(c.opts.CuratedPaths, c.logger)
-	c.withholdCondemned(ctx, &st, pf, denied)
+	suppressReservedCandidates(&st, live, pf.Subscriptions.Sources)
 	next, managed, deleted, curated := c.mergeManaged(pf, live, rr, prune, denied)
 	inlineCount := 0
 	if c.opts.InlineEnabled {
-		if s, n, ok := c.buildInlineSource(inline); ok {
-			// A hand-added entry is never renamed, and the duplicate would make
-			// validatePrivate refuse this write and every later one.
-			if slices.ContainsFunc(next, func(e source) bool { return e.Name == s.Name }) {
-				c.logger.Warn().Str("source", s.Name).
-					Msg("a hand-added entry holds the inline aggregate's name; skipping the inline harvest rather than writing a duplicate")
-			} else {
-				next = append(next, s)
-				inlineCount = n
-			}
-		}
+		next, inlineCount = c.appendInlineHarvest(next, inline)
 	}
+	if lifecycle {
+		if err = c.finishSourceCycle(ctx, &st, pf, next, rr, prune, replayedRemovals); err != nil {
+			c.logger.Error().Err(err).Msg("source cycle commit failed")
+		}
+		return
+	}
+
+	c.finishLegacyCycle(&st, pf, next, managed, deleted, rr, inlineCount, curated)
+}
+
+func (c *Crawler) finishLegacyCycle(st *state, pf privateFile, next, managed []source, deleted []string, rr recheckResult, inlineCount, curated int) {
 	// pf.adopted first: the migration rewrote the very snapshot this compares
 	// against, so an otherwise idle cycle would call the file unchanged and
 	// leave the corpus prefixed forever.
@@ -487,12 +599,12 @@ func (c *Crawler) RunOnce(ctx context.Context) {
 		// which withdraws any earlier bulk-prune proposal — otherwise six quiet
 		// hours would leave that refusal standing to authorize whatever the
 		// next fault comes up with.
-		c.withdrawBulkPrune(&st)
+		c.withdrawBulkPrune(st)
 		c.logger.Info().Int("managed", len(managed)).
 			Int("rechecked", rr.checked).Int("revived", rr.revived).Msg("no change")
 		return
 	}
-	if !c.allowShrink(&st, before, deleted, len(managed)) {
+	if !c.allowShrink(st, managedCount(pf), deleted, len(managed)) {
 		return
 	}
 	pf.Subscriptions.Sources = next
@@ -645,12 +757,6 @@ func (c *Crawler) mergeManaged(pf privateFile, live map[string]origin, rr rechec
 	// curated set stays apart from used so the file's own duplicates, which
 	// validatePrivate already refuses on the write, are not misreported as
 	// curated collisions.
-	curatedCollision := func(s source) {
-		if curatedSet[s.Name] {
-			c.logger.Error().Str("source", s.Name).Str("path", c.opts.PrivatePath).
-				Msg("a managed-overlay entry already holds a curated name; the merged config would be unloadable until one of them is renamed")
-		}
-	}
 	// A sheltered entry's URL is reserved like its name: the entry is already
 	// the operator's fetch of that URL, so a live rediscovery of it must not
 	// mint a managed duplicate. The minted mirror would carry no hwid of its
@@ -664,30 +770,26 @@ func (c *Crawler) mergeManaged(pf privateFile, live map[string]origin, rr rechec
 	for _, s := range pf.Subscriptions.Sources {
 		switch {
 		case s.Body != "" && s.Managed:
-			// Only the crawler's own aggregate is regenerated by RunOnce; drop
-			// the stale one so it is not double-counted. Nobody regenerates a
-			// hand-added body source, so it falls through to the shelter.
-			continue
+			if c.opts.InlineEnabled && s.Name == inlineSourceName {
+				continue
+			}
+			kept = append(kept, s)
+			used[s.Name] = true
 		// The field is the authority: a name says nothing about who owns the
 		// entry, so switching on one would put hand-added sources under the
 		// crawler's prune and let its own entries be sheltered by a rename.
 		case s.Managed:
 			all[s.URL] = struct{}{}
 			existing[s.URL] = s
-			curatedCollision(s)
+			c.logCuratedCollision(s, curatedSet)
 			used[s.Name] = true
 		default:
 			// Sheltered because the field is absent, which is now the whole
 			// test: an unmarked entry is nobody's but the operator's.
 			kept = append(kept, s)
-			curatedCollision(s)
+			c.logCuratedCollision(s, curatedSet)
 			used[s.Name] = true
-			if s.URL != "" {
-				if shelteredURLs == nil {
-					shelteredURLs = make(map[string]struct{})
-				}
-				shelteredURLs[s.URL] = struct{}{}
-			}
+			shelteredURLs = shelterSourceURL(shelteredURLs, s.URL)
 		}
 	}
 	for u := range live {
@@ -704,6 +806,24 @@ func (c *Crawler) mergeManaged(pf privateFile, live map[string]origin, rr rechec
 	sort.Slice(managed, func(i, j int) bool { return managed[i].Name < managed[j].Name })
 	kept = append(kept, managed...)
 	return kept, managed, deleted, curated
+}
+
+func shelterSourceURL(urls map[string]struct{}, url string) map[string]struct{} {
+	if url == "" {
+		return urls
+	}
+	if urls == nil {
+		urls = make(map[string]struct{})
+	}
+	urls[url] = struct{}{}
+	return urls
+}
+
+func (c *Crawler) logCuratedCollision(s source, curatedSet map[string]bool) {
+	if curatedSet[s.Name] {
+		c.logger.Error().Str("source", s.Name).Str("path", c.opts.PrivatePath).
+			Msg("a managed-overlay entry already holds a curated name; the merged config would be unloadable until one of them is renamed")
+	}
 }
 
 // mintRetained walks the merged URL set (live ∪ the cycle-start managed corpus)
@@ -774,9 +894,8 @@ func mintSource(u string, prev source, o origin, used map[string]bool) source {
 // not-live verdict prunes at once, and the same verdict's Dead stamp (see
 // rememberVerdicts) then withholds the URL from rediscovery for the stamp's
 // whole TTL: the prune is not a one-cycle reprieve, and a pruned URL's revival
-// needs no edit only after that re-probe period expires. An undetermined verdict
-// prunes only after the retirement window has run out on it (state.ageManaged),
-// because a panel can serve a placeholder or an empty pool for a cycle. A source
+// needs no edit only after that re-probe period expires. Unknown verdicts stay
+// present until a durable lifecycle transition authorizes removal. A source
 // that appeared in the re-loaded file mid-cycle was never checked and is kept.
 // prune is the cycle's decision, not opts.Prune — a cycle that learned nothing
 // prunes nothing.
@@ -793,7 +912,7 @@ func retainManaged(u string, live map[string]origin, rr recheckResult, prune boo
 		return true
 	}
 	if rr.unknown[u] {
-		return !rr.stale[u]
+		return true
 	}
 	return false
 }
@@ -950,6 +1069,12 @@ func (c *Crawler) withdrawBulkPrune(st *state) {
 // (tests seeding a file); the dirty gate lives here on the cycle path.
 func (c *Crawler) persistState(st *state) {
 	if !st.dirty {
+		return
+	}
+	if st.SchemaVersion == lifecycleSchemaVersion && c.opts.StatePath != "" {
+		if err := c.persistLifecycle(st); err != nil {
+			c.logger.Warn().Err(err).Msg("save crawler lifecycle state failed")
+		}
 		return
 	}
 	if err := saveState(c.opts.StatePath, *st); err != nil {
@@ -1650,30 +1775,7 @@ const privateFileMode os.FileMode = 0o644
 // fsynced before the rename, so a crash mid-write never leaves a truncated
 // file behind. The temp file is removed when any step after its creation fails.
 func writeFileAtomic(path string, b []byte, perm os.FileMode) error {
-	tmp := path + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm)
-	if err != nil {
-		return fmt.Errorf("open temp: %w", err)
-	}
-	if _, writeErr := f.Write(b); writeErr != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-		return fmt.Errorf("write temp: %w", writeErr)
-	}
-	if syncErr := f.Sync(); syncErr != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-		return fmt.Errorf("sync temp: %w", syncErr)
-	}
-	if closeErr := f.Close(); closeErr != nil {
-		_ = os.Remove(tmp)
-		return fmt.Errorf("close temp: %w", closeErr)
-	}
-	if renameErr := os.Rename(tmp, path); renameErr != nil {
-		_ = os.Remove(tmp)
-		return fmt.Errorf("rename: %w", renameErr)
-	}
-	return nil
+	return writeFileAtomicWithFault(path, b, perm, nil)
 }
 
 func sameSources(a, b []source) bool {

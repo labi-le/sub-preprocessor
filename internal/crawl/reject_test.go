@@ -19,6 +19,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 	"unsafe"
 
 	"github.com/rs/zerolog"
@@ -142,12 +143,14 @@ func fixtureCrawler(t *testing.T, logger zerolog.Logger, page string, seen *[]st
 	}
 	return &Crawler{
 		opts: Options{
-			Channels:    []string{fixChannel},
-			PrivatePath: priv,
-			StatePath:   filepath.Join(dir, "state.json"),
-			Pages:       1,
-			Prune:       true,
-			MaxDepth:    0,
+			ReserveInterval: 24 * time.Hour,
+			TrialLease:      3 * time.Hour,
+			Channels:        []string{fixChannel},
+			PrivatePath:     priv,
+			StatePath:       filepath.Join(dir, "state.json"),
+			Pages:           1,
+			Prune:           true,
+			MaxDepth:        0,
 		},
 		client: pageFetcher{pages: map[string]string{"https://t.me/s/" + fixChannel: page}},
 		classifyFn: func(ctx context.Context, hc *http.Client, u fetch.SubscriptionURL, _ string) (classify.Result, error) {

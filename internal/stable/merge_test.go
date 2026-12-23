@@ -41,7 +41,7 @@ func TestMergeDedupesAndRelabels(t *testing.T) {
 	entries := stable.Merge([]stable.SourceBody{
 		sourceBody("alpha", alpha),
 		sourceBody("beta", beta),
-	})
+	}).Entries
 
 	want := []stable.Entry{
 		{Label: "alpha-001", Raw: "vless://uuid-a@host.example:443?type=tcp#alpha-001", Addr: "host.example:443"},
@@ -73,7 +73,7 @@ func TestMergeCarriesNodeIP(t *testing.T) {
 	entries := stable.Merge([]stable.SourceBody{{
 		Name:  "src",
 		Nodes: []preprocess.NodeResult{{Raw: "vless://u@h.example:443#[GEO:FI][IP:1.2.3.4] orig", IP: ip}},
-	}})
+	}}).Entries
 	if len(entries) != 1 {
 		t.Fatalf("want 1 entry, got %d", len(entries))
 	}
@@ -94,7 +94,7 @@ func TestMergeCarriesNodeIP(t *testing.T) {
 func TestMergeEmptyInput(t *testing.T) {
 	t.Parallel()
 
-	if got := stable.Merge(nil); len(got) != 0 {
+	if got := stable.Merge(nil).Entries; len(got) != 0 {
 		t.Fatalf("expected no entries, got %+v", got)
 	}
 }
@@ -105,7 +105,7 @@ func TestMergeRelabelsVmessViaPs(t *testing.T) {
 	body := "vmess://" +
 		base64.StdEncoding.EncodeToString([]byte(`{"add":"1.2.3.4","port":"443","ps":"Original","id":"uuid"}`))
 
-	entries := stable.Merge([]stable.SourceBody{sourceBody("avia", body)})
+	entries := stable.Merge([]stable.SourceBody{sourceBody("avia", body)}).Entries
 	if len(entries) != 1 {
 		t.Fatalf("got %d entries, want 1", len(entries))
 	}
@@ -154,7 +154,7 @@ func TestMergeRelabelsVmessAEADViaFragment(t *testing.T) {
 	t.Parallel()
 
 	line := "vmess://uuid@1.2.3.4:443?encryption=auto&security=tls#Original"
-	entries := stable.Merge([]stable.SourceBody{sourceBody("avia", line)})
+	entries := stable.Merge([]stable.SourceBody{sourceBody("avia", line)}).Entries
 	if len(entries) != 1 {
 		t.Fatalf("got %d entries, want 1: %+v", len(entries), entries)
 	}
@@ -209,7 +209,7 @@ func mihomoProxyMap(t *testing.T, link string) map[string]any {
 func TestMergeRelabelsSSRViaRemarks(t *testing.T) {
 	t.Parallel()
 
-	entries := stable.Merge([]stable.SourceBody{sourceBody("src", ssrLink("Original"))})
+	entries := stable.Merge([]stable.SourceBody{sourceBody("src", ssrLink("Original"))}).Entries
 	if len(entries) != 1 {
 		t.Fatalf("want 1 entry, got %d: %+v", len(entries), entries)
 	}
@@ -236,7 +236,7 @@ func TestMergeMixedCaseHostsCollapse(t *testing.T) {
 	// Hostnames are case-insensitive: mixed-case duplicates must collapse and
 	// share one lowercased dead-cache key, while Raw keeps the original casing.
 	body := "vless://a@HOST.Example:443#one\nvless://b@host.EXAMPLE:443#two\n"
-	entries := stable.Merge([]stable.SourceBody{sourceBody("src", body)})
+	entries := stable.Merge([]stable.SourceBody{sourceBody("src", body)}).Entries
 	if len(entries) != 1 {
 		t.Fatalf("mixed-case duplicates must collapse to 1 entry, got %d: %+v", len(entries), entries)
 	}
@@ -264,7 +264,7 @@ func TestMergeDropsPlaceholderNodes(t *testing.T) {
 		"vless://a1b2c3d4-0000-4000-8000-000000000001@198.51.100.2:443#real\n" +
 		"trojan://0@203.0.113.3:443#short zero password is a password\n"
 
-	entries := stable.Merge([]stable.SourceBody{sourceBody("src", body)})
+	entries := stable.Merge([]stable.SourceBody{sourceBody("src", body)}).Entries
 
 	want := []stable.Entry{
 		{Label: "src-001", Raw: "vless://a1b2c3d4-0000-4000-8000-000000000001@198.51.100.2:443#src-001", Addr: "198.51.100.2:443"},
@@ -298,7 +298,7 @@ func TestMergeDropsLocalAddressNodes(t *testing.T) {
 		cred + "[::1]:443#loopback6\n" +
 		cred + "192.0.2.10:8080#real\n"
 
-	entries := stable.Merge([]stable.SourceBody{sourceBody("src", body)})
+	entries := stable.Merge([]stable.SourceBody{sourceBody("src", body)}).Entries
 
 	want := []stable.Entry{
 		{Label: "src-001", Raw: cred + "192.0.2.10:8080#src-001", Addr: "192.0.2.10:8080"},
@@ -323,7 +323,7 @@ func TestMergePlaceholderDoesNotShadowRealNode(t *testing.T) {
 	entries := stable.Merge([]stable.SourceBody{
 		sourceBody("alpha", "vless://00000000-0000-0000-0000-000000000000@192.0.2.1:443#notice\n"),
 		sourceBody("beta", "vless://a1b2c3d4-0000-4000-8000-000000000001@192.0.2.1:443#real\n"),
-	})
+	}).Entries
 	if len(entries) != 1 {
 		t.Fatalf("got %d entries, want 1: %+v", len(entries), entries)
 	}
@@ -352,7 +352,7 @@ func TestMergeAddrsSurviveArenaBlockBoundaries(t *testing.T) {
 		want = append(want, addr)
 	}
 
-	entries := stable.Merge([]stable.SourceBody{sourceBody("alpha", body.String())})
+	entries := stable.Merge([]stable.SourceBody{sourceBody("alpha", body.String())}).Entries
 
 	if len(entries) != nodes {
 		t.Fatalf("got %d entries, want %d", len(entries), nodes)
@@ -381,7 +381,7 @@ func TestMergeVmessLabelsSurviveArenaBlockBoundaries(t *testing.T) {
 		body.WriteString("vmess://" + base64.StdEncoding.EncodeToString([]byte(doc)) + "\n")
 	}
 
-	entries := stable.Merge([]stable.SourceBody{sourceBody("alpha", body.String())})
+	entries := stable.Merge([]stable.SourceBody{sourceBody("alpha", body.String())}).Entries
 
 	if len(entries) != nodes {
 		t.Fatalf("got %d entries, want %d", len(entries), nodes)
@@ -428,7 +428,7 @@ func TestMergeBoundsMirroredReservation(t *testing.T) {
 		bodies[i] = sourceBody(fmt.Sprintf("copy%d", i), body)
 	}
 
-	entries := stable.Merge(bodies)
+	entries := stable.Merge(bodies).Entries
 
 	if len(entries) != unique {
 		t.Fatalf("got %d entries, want %d", len(entries), unique)
@@ -462,7 +462,7 @@ func TestMergeGrowsWithoutLosingDedupe(t *testing.T) {
 		sourceBody("alpha", strings.Join(alpha, "\n")),
 		sourceBody("beta", strings.Join(beta, "\n")),
 		sourceBody("gamma", strings.Join(gamma, "\n")),
-	})
+	}).Entries
 
 	type want struct{ label, addr string }
 	wants := make([]want, 0, 4000)

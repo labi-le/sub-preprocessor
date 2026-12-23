@@ -33,9 +33,10 @@ type Controller struct {
 	logger       zerolog.Logger
 	reporter     Reporter
 
-	checker *Checker
-	cancel  context.CancelFunc
-	done    chan struct{}
+	checker           *Checker
+	resolvedGeminiKey string
+	cancel            context.CancelFunc
+	done              chan struct{}
 }
 
 func NewController(
@@ -64,21 +65,14 @@ func NewController(
 // becomes part of that spec, so the policy and the processor built from the
 // same config are published as one generation.
 //
-// An empty merged source list is refused rather than obeyed once a worker runs.
-// Every source of this deployment comes from an overlay, so an empty list is
-// nearly always a missing or truncated sources.yaml/private.yaml, and stopping
-// the worker on it would cancel the cycle in flight and freeze /stable.txt on
-// its last publication with nothing behind it. Keeping the previous spec live
-// -- processor included, so no cycle runs with this config's processor and the
-// older policy -- costs a stale source list until the config is fixed, and a
-// deliberate disable is a restart (or an explicitly empty list at startup,
-// which never starts one).
+// Empty reloads need explicit private-overlay authorization and may retire only
+// managed URL sources: missing files must not erase curated or inline sources.
 //
 // A refusal is reported as false with a nil error, never as an error: the
 // caller must not commit the config, and must not publish this config's
 // processor either, or the worker would pair it with the older policy.
 func (c *Controller) Apply(cfg config.Config) (bool, error) {
-	if !cfg.SubscriptionsEnabled() {
+	if !cfg.SubscriptionsEnabled() && !c.acceptEmptySources(cfg) {
 		if c.checker != nil {
 			c.logger.Warn().Msg("reloaded config has no subscription sources; keeping the running worker on its previous sources (check the sources.yaml/private.yaml overlays)")
 		}
@@ -106,6 +100,7 @@ func (c *Controller) Apply(cfg config.Config) (bool, error) {
 	filters := buildNodeFilters(names, prober, c.store, c.logger)
 
 	spec := CheckerSpec{
+		PolicyKey:     policyKey(cfg, geminiKey),
 		Sources:       subs.Sources,
 		Denied:        denied,
 		Interval:      subs.Interval,
@@ -120,16 +115,22 @@ func (c *Controller) Apply(cfg config.Config) (bool, error) {
 
 	if c.checker != nil {
 		c.checker.Reconfigure(spec, c.filterer())
+		c.resolvedGeminiKey = geminiKey
 		c.logger.Info().Int("sources", len(subs.Sources)).Dur("interval", subs.Interval).
 			Msg("subscription checker reconfigured; the new settings apply from its next scheduled cycle")
 
 		return true, nil
 	}
 
-	checker := NewChecker(spec, c.filterer, c.store, c.dead, c.holder, c.snapshotPath, c.logger, c.reporter)
+	epoch, err := newOutcomeEpoch()
+	if err != nil {
+		return false, err
+	}
+	checker := newCheckerWithEpoch(spec, c.filterer, c.store, c.dead, c.holder, c.snapshotPath, c.logger, c.reporter, epoch)
 	ctx, cancel := context.WithCancel(c.baseCtx)
 	done := make(chan struct{})
 	c.checker = checker
+	c.resolvedGeminiKey = geminiKey
 	c.cancel = cancel
 	c.done = done
 	go func() {
@@ -141,16 +142,36 @@ func (c *Controller) Apply(cfg config.Config) (bool, error) {
 	return true, nil
 }
 
-// UseProcessor publishes p for the next cycle without rebuilding the worker
-// policy, for a reload that changed only processor-owned settings (geo
-// sources, resolvers, the cidr allow-list) and never went through Apply. The
-// swap still lands as a whole generation: the live spec is copied forward with
-// the new processor, so the next cycle reads one coherent pair.
-func (c *Controller) UseProcessor(p *preprocess.Processor) {
-	if c.checker == nil {
-		return
+func (c *Controller) acceptEmptySources(cfg config.Config) bool {
+	if c.checker == nil || !cfg.ExplicitEmptyPrivateSources() {
+		return false
 	}
-	c.checker.UseFilterer(p)
+	for _, src := range c.checker.spec.Load().Sources {
+		if !src.Managed || src.URL == "" || src.Body != "" {
+			return false
+		}
+	}
+	return true
+}
+
+// UseProcessor takes the full config to compare subsequent source-only updates.
+func (c *Controller) UseProcessor(p *preprocess.Processor, cfg config.Config) error {
+	if c.checker == nil {
+		return nil
+	}
+	geo := cfg.GeoBlock
+	_, _, armed := foldNodeSpecs(cfg.NodeFilterSpecs(), &geo)
+	key, err := resolveGeminiKey(geo.Gemini, armed)
+	if err != nil {
+		return err
+	}
+	// A rotated file secret also requires rebuilding the prober that holds it.
+	if key != c.resolvedGeminiKey {
+		_, err = c.Apply(cfg)
+		return err
+	}
+	c.checker.UseFilterer(p, policyKey(cfg, key))
+	return nil
 }
 
 // foldNodeSpecs folds each through-node spec's per-entry overrides back into

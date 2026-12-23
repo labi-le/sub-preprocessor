@@ -5,7 +5,50 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 )
+
+func TestExplicitEmptyPrivateSources(t *testing.T) {
+	cases := map[string]struct {
+		body string
+		want bool
+	}{
+		"explicit":  {"subscriptions:\n  sources: []\n", true},
+		"flow":      {"{subscriptions: {sources: []}}", true},
+		"empty":     {"", false},
+		"comment":   {"# empty\n", false},
+		"null":      {"subscriptions:\n  sources: null\n", false},
+		"omitted":   {"subscriptions: {}\n", false},
+		"truncated": {"subscriptions:\n  sources: [", false},
+		"unknown":   {"subscriptions: {sources: [], extra: true}", false},
+		"duplicate": {"subscriptions: {sources: [], sources: []}", false},
+		"trailing":  {"subscriptions: {sources: []}\n---\nsubscriptions: {sources: []}\n", false},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			if got := explicitEmptyPrivateSources([]byte(tc.body)); got != tc.want {
+				t.Fatalf("authorization=%v want=%v", got, tc.want)
+			}
+		})
+	}
+	a, b := Config{}, Config{}
+	b.explicitEmptyPrivateSources = true
+	if !SubscriptionsChanged(a, b) || Equal(a, b) {
+		t.Fatal("authorization change missing from reload comparison")
+	}
+	encodedA, err := yaml.Marshal(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encodedB, err := yaml.Marshal(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(encodedA) != string(encodedB) {
+		t.Fatal("authorization provenance leaked into policy serialization")
+	}
+}
 
 // TestMergeSourcesOverlayRefusesTheMarkItLoads pins the curated-ownership rule to
 // the file rather than to Load's statement order. The list handed in already

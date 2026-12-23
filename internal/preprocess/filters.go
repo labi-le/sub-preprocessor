@@ -11,6 +11,7 @@ import (
 	"domains.lst/sub-preprocessor/internal/cidrset"
 	"domains.lst/sub-preprocessor/internal/config"
 	"domains.lst/sub-preprocessor/internal/filter"
+	"domains.lst/sub-preprocessor/internal/geofeed"
 )
 
 // Filter processes a node's IPs through one IP-stage filter.
@@ -45,11 +46,25 @@ func (f *GeofeedFilter) Process(_ context.Context, ips []netip.Addr, pctx *Pipel
 	if filter.IsFull(pctx.Allowed) && filter.IsEmpty(pctx.Denied) {
 		return ips
 	}
-	result := filter.Permitted(pctx.Lookup, ips, pctx.Allowed, pctx.Denied)
-	if len(result) == 0 {
+	n := 0
+	for _, ip := range ips {
+		country := geofeed.LookupCountry(pctx.Lookup, ip)
+		if country == (geofeed.CountryCode{}) {
+			pctx.unverified(ip)
+		}
+		if !filter.Permits(pctx.Allowed, pctx.Denied, country) {
+			if country != (geofeed.CountryCode{}) {
+				pctx.rejectedIP(ip)
+			}
+			continue
+		}
+		ips[n] = ip
+		n++
+	}
+	if n == 0 {
 		pctx.Stats.GeoDrop++
 	}
-	return result
+	return ips[:n]
 }
 
 // ASNFilter drops nodes whose AS name matches configured deny patterns and
@@ -74,6 +89,9 @@ func (f *ASNFilter) isNameDenied(name string) bool {
 
 func (f *ASNFilter) Process(ctx context.Context, ips []netip.Addr, pctx *PipelineContext) []netip.Addr {
 	if f.resolver == nil {
+		for _, ip := range ips {
+			pctx.unverified(ip)
+		}
 		return ips
 	}
 	n := 0
@@ -82,15 +100,20 @@ func (f *ASNFilter) Process(ctx context.Context, ips []netip.Addr, pctx *Pipelin
 	for _, ip := range ips {
 		result, err := f.resolver.Resolve(ctx, ip)
 		if err != nil {
+			pctx.unverified(ip)
 			ips[n] = ip
 			n++
 			continue
 		}
+		if len(f.patterns) > 0 && result.Name == "" {
+			pctx.unverified(ip)
+		}
 		if result.Name != "" && f.isNameDenied(result.Name) {
 			asnDrop = true
+			pctx.rejectedIP(ip)
 			continue
 		}
-		if !filter.Permits(pctx.Allowed, pctx.Denied, result.Country) {
+		if !pctx.permitsASNLocation(ip, result.Country) {
 			geoDrop = true
 			continue
 		}
@@ -105,6 +128,19 @@ func (f *ASNFilter) Process(ctx context.Context, ips []netip.Addr, pctx *Pipelin
 		}
 	}
 	return ips[:n]
+}
+
+func (pctx *PipelineContext) permitsASNLocation(ip netip.Addr, country geofeed.CountryCode) bool {
+	if country == (geofeed.CountryCode{}) && (!filter.IsFull(pctx.Allowed) || !filter.IsEmpty(pctx.Denied)) {
+		pctx.unverified(ip)
+	}
+	if filter.Permits(pctx.Allowed, pctx.Denied, country) {
+		return true
+	}
+	if country != (geofeed.CountryCode{}) {
+		pctx.rejectedIP(ip)
+	}
+	return false
 }
 
 // CIDRFilter keeps the IPs inside a downloaded allow-list and drops a node
@@ -127,6 +163,8 @@ func (f *CIDRFilter) Process(_ context.Context, ips []netip.Addr, pctx *Pipeline
 		if set.Contains(ip) {
 			ips[n] = ip
 			n++
+		} else {
+			pctx.rejectedIP(ip)
 		}
 	}
 	if n == 0 {

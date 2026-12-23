@@ -25,6 +25,7 @@ import (
 	"domains.lst/sub-preprocessor/internal/filter"
 	"domains.lst/sub-preprocessor/internal/geofeed"
 	"domains.lst/sub-preprocessor/internal/preprocess"
+	"domains.lst/sub-preprocessor/internal/sourceoutcome"
 	"domains.lst/sub-preprocessor/internal/stable"
 )
 
@@ -644,6 +645,14 @@ func (a *cancellingAnnotator) Annotate(
 	return a.offline
 }
 
+type publishOutcomeReporter struct {
+	fakeReporter
+	outcome *sourceoutcome.Snapshot
+}
+
+func (r *publishOutcomeReporter) ObserveOutcomes(s *sourceoutcome.Snapshot) { r.outcome = s }
+func (r *publishOutcomeReporter) InvalidateOutcomes()                       { r.outcome = nil }
+
 func TestCheckerCancellationDuringPublishKeepsPrevious(t *testing.T) {
 	t.Parallel()
 
@@ -661,13 +670,17 @@ func TestCheckerCancellationDuringPublishKeepsPrevious(t *testing.T) {
 	holder := stable.NewHolder()
 	previous := &stable.Snapshot{Payload: []byte("old\n"), UpdatedAt: time.Now()}
 	holder.Store(previous)
-	rep := &fakeReporter{}
+	previousOutcome := &sourceoutcome.Snapshot{Generation: "previous"}
+	rep := &publishOutcomeReporter{outcome: previousOutcome}
 	c := stable.NewChecker(
 		testCheckerSpec(prober),
 		func() stable.Filterer { return filterer }, nil, nil, holder, "", zerolog.Nop(), rep,
 	)
 
 	err := c.RunOnce(ctx)
+	if rep.outcome != previousOutcome {
+		t.Error("annotation cancellation replaced prior outcome")
+	}
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("RunOnce must surface the publish-phase cancellation, got %v", err)
 	}

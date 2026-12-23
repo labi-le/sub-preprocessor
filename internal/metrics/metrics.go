@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -65,6 +66,7 @@ const (
 // Metrics holds the latest cycle report plus lifetime counters and renders them
 // on scrape. It satisfies stable.Reporter. Use New; the zero value is not ready.
 type Metrics struct {
+	outcomes     atomic.Pointer[outcomeFrame]
 	mu           sync.RWMutex
 	last         *stable.CycleReport
 	lastAt       time.Time
@@ -114,6 +116,7 @@ func (m *Metrics) writeMetrics(dst io.Writer) {
 
 	counter(w, "stable_cycles_total", "Stable cycles attempted (published + failed).", cyclesTotal)
 	counter(w, "stable_cycle_failures_total", "Stable cycles that did not publish a new list.", cyclesFailed)
+	writeOutcomes(w, m.outcomes.Load())
 
 	if r == nil {
 		return

@@ -3,6 +3,7 @@ package metrics
 import (
 	"net/http"
 	"sync/atomic"
+	"time"
 )
 
 // CrawlCounters holds the crawler's lifetime traversal counters: the topic
@@ -71,6 +72,31 @@ type CrawlCounters struct {
 // process, and its Serve surface renders through this package.
 var Crawl CrawlCounters
 
+type ReserveStats struct {
+	Active, Reserved, Trial, Pending int
+	ObservedAt                       time.Time
+}
+
+var reserveSnapshot atomic.Pointer[ReserveStats]
+
+// ObserveReserve takes a value so callers cannot mutate a frame held by a scrape.
+func ObserveReserve(s ReserveStats) {
+	reserveSnapshot.Store(&s)
+}
+
+func writeReserve(w *exposition) {
+	s := reserveSnapshot.Load()
+	if s == nil {
+		return
+	}
+	help(w, "stable_crawl_source_lifecycle_sources", "gauge", "Managed URL sources in the last durably observed lifecycle state.")
+	sample(w, "stable_crawl_source_lifecycle_sources", []byte(`state="active"`), float64(s.Active))
+	sample(w, "stable_crawl_source_lifecycle_sources", []byte(`state="reserved"`), float64(s.Reserved))
+	sample(w, "stable_crawl_source_lifecycle_sources", []byte(`state="trial"`), float64(s.Trial))
+	gauge(w, "stable_crawl_source_transitions_pending", "Pending durable transitions; overlaps lifecycle counts.", float64(s.Pending))
+	gauge(w, "stable_crawl_source_state_timestamp_seconds", "Unix time the lifecycle state was last durably observed.", float64(s.ObservedAt.Unix()))
+}
+
 // CrawlStats is a point-in-time read of the counter set, shaped for the
 // per-cycle log line: scan snapshots before its loop and reports Since it.
 type CrawlStats struct {
@@ -136,10 +162,9 @@ func (cc *CrawlCounters) Since(prev CrawlStats) CrawlStats {
 	}
 }
 
-// writeCrawl renders the crawler's counters. Label-less by construction: the
-// traversal is fleet-wide, and `source` stays the only per-source label in
-// this package's output.
+// Fleet-wide counters and fixed lifecycle labels avoid exposing private descriptors.
 func writeCrawl(w *exposition) {
+	writeReserve(w)
 	s := Crawl.Stats()
 	counter(w, "stable_crawl_topic_pages_total", "Forum-topic embed pages the crawler fetched successfully.", s.TopicPages)
 	counter(w, "stable_crawl_topic_live_total", "Fetched topic pages that yielded at least one live subscription.", s.TopicLive)

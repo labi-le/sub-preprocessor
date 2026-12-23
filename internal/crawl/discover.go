@@ -125,6 +125,7 @@ func (c *Crawler) scan(ctx context.Context, st *state, dead map[string]time.Time
 
 	topicsBefore := metrics.Crawl.Stats()
 
+	reserved := st.reservedURLs()
 	seeds := c.buildSeeds(st)
 	if len(seeds) == 0 {
 		c.logger.Warn().Str("channels_file", c.opts.ChannelsPath).
@@ -159,7 +160,7 @@ func (c *Crawler) scan(ctx context.Context, st *state, dead map[string]time.Time
 
 		// Children enqueue unmarked: admitNode owns every refusal, and
 		// pre-filtering here would double-bookkeep the very maps it marks.
-		children, dead := c.scanChannel(ctx, n, st, dead, live, &inline, &cursors, rej, &lad)
+		children, dead := c.scanChannel(ctx, n, st, dead, reserved, live, &inline, &cursors, rej, &lad)
 		queue = append(queue, children...)
 		deadOut = append(deadOut, dead...)
 	}
@@ -344,7 +345,7 @@ func (c *Crawler) reportTopics(ts metrics.CrawlStats) {
 //
 // dead is this cycle's remembered-dead set (state.Dead); classifyAll skips
 // those URLs without fetching and reports them under rejectDead. nil-safe.
-func (c *Crawler) scanChannel(ctx context.Context, n scanNode, st *state, dead map[string]time.Time, live map[string]origin, inline *[]string, cs *cursorStats, rej *rejects, lad *ladder) (children []scanNode, deadOut []string) {
+func (c *Crawler) scanChannel(ctx context.Context, n scanNode, st *state, dead map[string]time.Time, reserved map[string]struct{}, live map[string]origin, inline *[]string, cs *cursorStats, rej *rejects, lad *ladder) (children []scanNode, deadOut []string) {
 	pages, cursorLost, viaTopic, listingFailed := c.scrapeChat(ctx, n.ref, c.pagesFor(n))
 	if cursorLost {
 		cs.paged++
@@ -372,6 +373,7 @@ func (c *Crawler) scanChannel(ctx context.Context, n scanNode, st *state, dead m
 	// nothing, so only topic-bearing channels pay the join.
 	refName := n.ref.String()
 	cand := c.harvestPages(pages, inline, rej, n.ref.slug)
+	st.removeReservedDiscoveries(cand, reserved, refName)
 	var found map[string]bool
 	found, _, deadOut = c.classifyAll(ctx, keys(cand), dead, rej, n.ref.slug, cand, nil)
 	for u := range found {
@@ -411,6 +413,52 @@ func (c *Crawler) scanChannel(ctx context.Context, n scanNode, st *state, dead m
 	}
 
 	return childRefs(pages, n, viaTopic), deadOut
+}
+
+func (st *state) removeReservedDiscoveries(candidates map[string]uint64, reserved map[string]struct{}, provenance string) {
+	for url := range candidates {
+		if _, held := reserved[url]; held {
+			st.recordRediscovery(url, provenance, time.Now())
+			delete(candidates, url)
+		}
+	}
+}
+
+func excludeCurrentTrials(active map[string]bool, current []source, st *state) {
+	for _, src := range current {
+		if r, ok := st.Sources[sourceIdentity(src)]; ok && r.Lifecycle != sourceActive {
+			delete(active, src.URL)
+		}
+	}
+}
+
+const maxRediscoveryProvenance = 256
+
+func (st *state) recordRediscovery(url, provenance string, now time.Time) {
+	if len(provenance) > maxRediscoveryProvenance {
+		provenance = provenance[:maxRediscoveryProvenance]
+	}
+	for id, r := range st.Sources {
+		if r.Descriptor.URL != url {
+			continue
+		}
+		r.LastRediscoveredAt = now
+		r.Provenance = provenance
+		st.Sources[id] = r
+		st.dirty = true
+	}
+}
+
+func suppressReservedCandidates(st *state, live map[string]origin, current []source) {
+	for u := range st.reservedURLs() {
+		if o, found := live[u]; found {
+			st.recordRediscovery(u, o.label(), time.Now())
+			if containsSourceURL(current, u) {
+				continue
+			}
+			delete(live, u)
+		}
+	}
 }
 
 // gateVerdict is the verdict candidate gave one rejected URL, memoized for the

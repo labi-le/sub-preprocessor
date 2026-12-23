@@ -16,6 +16,7 @@ import (
 	"domains.lst/sub-preprocessor/internal/fetch"
 	"domains.lst/sub-preprocessor/internal/filter"
 	"domains.lst/sub-preprocessor/internal/geofeed"
+	"domains.lst/sub-preprocessor/internal/subscription"
 	"github.com/rs/zerolog"
 )
 
@@ -461,8 +462,8 @@ func BenchmarkFilterNodesRequest(b *testing.B) {
 	const url = "https://sub.example.com/feed"
 	original := loadSubscription
 	b.Cleanup(func() { loadSubscription = original })
-	loadSubscription = func(context.Context, fetch.SubscriptionURL, string) ([]byte, error) {
-		return body, nil
+	loadSubscription = func(context.Context, fetch.SubscriptionURL, string) ([]byte, subscription.DecodeEvidence, error) {
+		return body, subscription.DecodeEvidence{State: subscription.DecodeComplete}, nil
 	}
 	ctx := context.Background()
 

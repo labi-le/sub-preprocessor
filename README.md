@@ -33,6 +33,7 @@ the router's own Mihomo can dial. That single dependency fixes the language.
 | `GET /healthz` | Returns `ok` |
 | `GET /favicon.ico` | `204`, so a browser probe is not logged as a miss |
 | `GET /metrics` | Prometheus exposition, on a **separate internal listener** (`server.metrics_listen`, default `:9090`) |
+| `GET /source-outcomes` | JSON source evaluation snapshot on the same internal listener; `503` until available, `405` for non-GET methods |
 
 Node parsing is scheme-generic: any `scheme://` URI line is parsed (`vless`,
 `trojan`, `hysteria2`, `tuic`, …) — there is deliberately no whitelist of
@@ -503,8 +504,46 @@ discovery phases that feed the same mint. The Telegram half:
   crawler's state file still remembers a managed corpus — a missing overlay,
   a `> private.yaml`, a failed external write — refuses the whole cycle with
   an error instead of letting this cycle's discoveries replace the harvested
-  corpus and its liveness streaks; restoring the file, or deleting the
-  crawler state to rebuild the corpus from scratch, is the way out.
+  corpus and its liveness streaks. Stop the crawler and restore coordinated
+  source/state backups; do not delete state to bypass the guard. An all-reserved
+  corpus is allowed when durable lifecycle records explain the empty overlay.
+
+### Shared source outcomes and reserve
+
+The crawler reads `GET /source-outcomes` from the service's internal listener.
+This is evaluation evidence, independent of whether `/stable.txt` was replaced.
+Exact shared connections credit every source that carries them; the existing
+`stable_source_published_nodes` metric remains exclusive first-source-wins
+attribution and is not the reserve signal. Missing or unknown evidence is not
+zero usefulness. The consumer rejects snapshots older than 3 hours.
+
+Managed URL descriptors move between `active`, `reserved` and leased `trial`
+states. Reserve removes the entry from the worker overlay but keeps its full
+descriptor in durable state for bounded future trials. Curated and hand-added
+entries and the inline aggregate are excluded. A useful trial returns to active;
+a zero or expired trial returns to reserve. Rediscovery cannot bypass reserve.
+
+Compiled defaults are `CRAWL_PROBATION=6`, `CRAWL_RESERVE_INTERVAL=24h`,
+`CRAWL_TRIAL_BUDGET=0`, `CRAWL_TRIAL_MAX_CONCURRENT=2` and `CRAWL_TRIAL_LEASE=3h`.
+The shipped Compose file deliberately overrides probation to `0` and leaves
+trial admissions at `0`. This is staged configuration, not a deployment claim.
+Neither switch stops liveness handling or pending/expired-trial reconciliation.
+
+An all-reserved reload is accepted only from an explicit single-document private
+overlay containing exactly `subscriptions.sources: []`, when the previous worker
+contained only managed URL sources. It invalidates outcomes immediately and
+allows later trial readmission. Missing or malformed overlays and loss of curated
+or inline sources do not authorize emptying the worker; startup empty still
+starts no worker.
+
+The state and overlay form a journaled transaction under `<CRAWL_STATE>.lock`.
+Stop the crawler or take that same lock before manual edits. Keep coordinated
+backups before migration; rollback to an older binary requires its matching
+state and overlay, not migrated state. Historical recovery uses
+`crawl-recover <private-manifest-path>` with reviewed full-URL evidence and a
+complete descriptor. It cannot reconstruct lost HWIDs, URLs or historical nodes.
+See [the endpoint schema, recovery manifest and rollout procedure](docs/guides/github.md#shared-source-outcomes-and-reserve)
+and [all environment controls](docs/guides/config.md#the-crawlers-env-only-blocks-github_-beside-crawl_).
 
 The inline harvest reads the newest page alone because a pasted node is a
 frozen `server:port` whose worth is the age of the message carrying it: at

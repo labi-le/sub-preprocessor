@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"strconv"
@@ -67,14 +68,15 @@ const (
 	// defaultGitHubCensusTTL bounds how stale the novelty baseline may be.
 	// Rebuilding it fetches the whole corpus once, so a shorter TTL buys
 	// accuracy with a few hundred requests.
-	defaultGitHubCensusTTL = 6 * time.Hour
-	// defaultCrawlOutcomesURL is the service metrics endpoint that source
-	// probation reads; the compose name resolves on the shared network.
-	defaultCrawlOutcomesURL = "http://sub-preprocessor:9090/metrics"
+	defaultGitHubCensusTTL  = 6 * time.Hour
+	defaultCrawlOutcomesURL = "http://sub-preprocessor:9090/source-outcomes"
 	// defaultCrawlProbation is the number of published service cycles with
 	// zero published nodes that condemn a managed source. One snapshot counts
 	// once because the fold keys on the publish timestamp.
-	defaultCrawlProbation = 6
+	defaultCrawlProbation          = 6
+	defaultCrawlReserveInterval    = 24 * time.Hour
+	defaultCrawlTrialLease         = 3 * time.Hour
+	defaultCrawlTrialMaxConcurrent = 2
 )
 
 func main() {
@@ -85,10 +87,15 @@ func main() {
 		case "crawl":
 			runCrawl()
 			return
+		case "crawl-recover":
+			ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+			code := runCrawlRecover(ctx, os.Args[2:], os.Stdout, os.Stderr)
+			stop()
+			os.Exit(code)
 		case "classify":
 			os.Exit(runClassify(os.Args[2:]))
 		default:
-			fmt.Fprintf(os.Stderr, "unknown command %q\nusage: %s [crawl | classify <url>]\n", os.Args[1], os.Args[0])
+			fmt.Fprintf(os.Stderr, "unknown command %q\nusage: %s [crawl | crawl-recover <private-manifest-path> | classify <url>]\n", os.Args[1], os.Args[0])
 			os.Exit(exitUsageError)
 		}
 	}
@@ -102,11 +109,36 @@ func main() {
 	stop()
 }
 
-// runCrawl runs the subscription crawler loop, configured entirely from the
-// environment so it needs no config.yaml of its own.
-func runCrawl() {
-	logger := zerolog.New(os.Stderr).With().Timestamp().Str("cmd", "crawl").Logger()
+func runCrawlRecover(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	if len(args) != 1 {
+		fmt.Fprintln(stderr, "usage: crawl-recover <private-manifest-path>")
+		return exitUsageError
+	}
+	if ctx.Err() != nil {
+		fmt.Fprintln(stderr, "recovery cancelled")
+		return 1
+	}
+	manifest, err := os.Open(args[0]) // #nosec G703 -- Local CLI operators authorize the manifest path; no sandbox boundary applies.
+	if err != nil {
+		fmt.Fprintln(stderr, "cannot open recovery manifest")
+		return 1
+	}
+	defer manifest.Close()
+	opts := crawl.Options{
+		PrivatePath:  getenv("CRAWL_PRIVATE", "/config/private.yaml"),
+		StatePath:    getenv("CRAWL_STATE", "/config/.crawler-state.json"),
+		CuratedPaths: splitList(getenv("CRAWL_CURATED", "/config/sources.yaml,/config/config.yaml")),
+	}
+	report, err := crawl.ImportRecovery(ctx, opts, manifest, time.Now())
+	if err != nil {
+		fmt.Fprintln(stderr, "recovery import failed")
+		return 1
+	}
+	fmt.Fprintf(stdout, "imported=%d already-present=%d unresolved=%d conflicting=%d\n", report.Imported, report.AlreadyPresent, report.Unresolved, report.Conflicting)
+	return 0
+}
 
+func crawlOptions() (crawl.Options, error) {
 	opts := crawl.Options{
 		Channels:     splitList(getenv("CRAWL_CHANNELS", "")),
 		ChannelsPath: getenv("CRAWL_CHANNELS_FILE", "/config/channels.yaml"),
@@ -127,12 +159,66 @@ func runCrawl() {
 		InlineMax:     intDefault(getenv("CRAWL_INLINE_MAX", ""), defaultCrawlInlineMax),
 		GitHub:        githubOptions(),
 	}
+	var err error
+	if opts.ReserveInterval, err = reserveDurationEnv("CRAWL_RESERVE_INTERVAL", defaultCrawlReserveInterval); err != nil {
+		return opts, err
+	}
+	if opts.TrialLease, err = reserveDurationEnv("CRAWL_TRIAL_LEASE", defaultCrawlTrialLease); err != nil {
+		return opts, err
+	}
+	if opts.TrialMaxConcurrent, err = reserveIntEnv("CRAWL_TRIAL_MAX_CONCURRENT", defaultCrawlTrialMaxConcurrent); err != nil {
+		return opts, err
+	}
+	if opts.TrialBudget, err = reserveIntEnv("CRAWL_TRIAL_BUDGET", 0); err != nil {
+		return opts, err
+	}
+	if err = opts.ValidateReserve(); err != nil {
+		return opts, fmt.Errorf("validate reserve options: %w", err)
+	}
+	return opts, nil
+}
+
+func reserveDurationEnv(key string, fallback time.Duration) (time.Duration, error) {
+	value, present := os.LookupEnv(key)
+	if !present {
+		return fallback, nil
+	}
+	duration, err := time.ParseDuration(value)
+	if err != nil || duration <= 0 {
+		return 0, fmt.Errorf("%s must be a positive duration", key)
+	}
+	return duration, nil
+}
+
+func reserveIntEnv(key string, fallback int) (int, error) {
+	value, present := os.LookupEnv(key)
+	if !present {
+		return fallback, nil
+	}
+	n, err := strconv.Atoi(value)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("%s must be a non-negative integer", key)
+	}
+	return n, nil
+}
+
+func runCrawl() {
+	logger := zerolog.New(os.Stderr).With().Timestamp().Str("cmd", "crawl").Logger()
+	opts, err := crawlOptions()
+	if err != nil {
+		logger.Error().Err(err).Msg("invalid crawler options")
+		os.Exit(exitUsageError)
+	}
+	c, err := crawl.New(opts, logger)
+	if err != nil {
+		logger.Error().Err(err).Msg("invalid crawler options")
+		os.Exit(exitUsageError)
+	}
 	interval := durationDefault(getenv("CRAWL_INTERVAL", ""), defaultCrawlInterval)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	c := crawl.New(opts, logger)
 	if getenv("CRAWL_RUN_ONCE", "0") == "1" {
 		c.RunOnce(ctx)
 		return
@@ -148,8 +234,8 @@ func runCrawl() {
 		// surface would report success to the supervisor while /crawl and
 		// /metrics stay dead: exit non-zero instead.
 		go func() {
-			if err := c.Serve(ctx, addr); err != nil && ctx.Err() == nil {
-				logger.Error().Err(err).Str("addr", addr).Msg("crawl HTTP server failed")
+			if serveErr := c.Serve(ctx, addr); serveErr != nil && ctx.Err() == nil {
+				logger.Error().Err(serveErr).Str("addr", addr).Msg("crawl HTTP server failed")
 				os.Exit(1)
 			}
 		}()

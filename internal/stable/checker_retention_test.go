@@ -17,6 +17,7 @@ import (
 	"domains.lst/sub-preprocessor/internal/fetch"
 	"domains.lst/sub-preprocessor/internal/ioutil"
 	"domains.lst/sub-preprocessor/internal/preprocess"
+	"domains.lst/sub-preprocessor/internal/sourceoutcome"
 	"domains.lst/sub-preprocessor/internal/stable"
 )
 
@@ -29,6 +30,7 @@ type poolFilterer struct {
 	perSource int
 	padBytes  int
 	freed     *atomic.Int64
+	rawFreed  *atomic.Int64
 }
 
 func (f poolFilterer) FilterNodes(
@@ -42,11 +44,12 @@ func (f poolFilterer) FilterNodes(
 		// Each Raw owns its bytes: nodes carved out of one shared fixture
 		// string would be kept alive by the fixture and prove nothing.
 		line := []byte("vless://u@" + name + strconv.Itoa(i) + ".example:443?pad=" + pad + "#n")
-		nodes[i] = preprocess.NodeResult{Raw: ioutil.UnsafeString(line), IP: ip}
+		nodes[i] = preprocess.NodeResult{Raw: ioutil.UnsafeString(line), IP: ip, Verified: true}
+		runtime.AddCleanup(&line[0], func(c *atomic.Int64) { c.Add(1) }, f.rawFreed)
 	}
 	runtime.AddCleanup(&nodes[0], func(c *atomic.Int64) { c.Add(1) }, f.freed)
 
-	return nodes, preprocess.Stats{}, nil
+	return nodes, preprocess.Stats{Evidence: preprocess.SourceEvidence{Decoded: true, Complete: true}}, nil
 }
 
 //nolint:ireturn // implements stable.Filterer
@@ -57,6 +60,9 @@ func (f poolFilterer) Annotator() preprocess.Annotator { return nil }
 type gcProber struct {
 	res      map[string]stable.ProbeResult
 	freed    *atomic.Int64
+	rawFreed *atomic.Int64
+	wantRaw  int64
+	sawRaw   int64
 	want     int64
 	sawFreed int64
 	heapKiB  uint64
@@ -67,7 +73,8 @@ func (p *gcProber) Probe(_ context.Context, _ []byte) (map[string]stable.ProbeRe
 	for {
 		runtime.GC()
 		p.sawFreed = p.freed.Load()
-		if p.sawFreed >= p.want || time.Now().After(deadline) {
+		p.sawRaw = p.rawFreed.Load()
+		if (p.sawFreed >= p.want && p.sawRaw >= p.wantRaw) || time.Now().After(deadline) {
 			break
 		}
 		time.Sleep(5 * time.Millisecond)
@@ -113,14 +120,17 @@ func retentionCycle(
 		perSource: perSource,
 		padBytes:  padBytes,
 		freed:     &atomic.Int64{},
+		rawFreed:  &atomic.Int64{},
 	}
 	prober := &gcProber{
 		res: map[string]stable.ProbeResult{
 			"alpha-001": {Successes: 5, MeanMs: 10},
 			"beta-001":  {Successes: 5, MeanMs: 20},
 		},
-		freed: filterer.freed,
-		want:  int64(len(sources)),
+		freed:    filterer.freed,
+		rawFreed: filterer.rawFreed,
+		wantRaw:  int64(len(sources) * perSource),
+		want:     int64(len(sources)),
 	}
 	holder := stable.NewHolder()
 	c := stable.NewChecker(
@@ -133,7 +143,7 @@ func retentionCycle(
 			Prober:        prober,
 		},
 		func() stable.Filterer { return filterer },
-		nil, dead, holder, "", zerolog.Nop(), nil,
+		nil, dead, holder, "", zerolog.Nop(), retentionOutcomeReporter{},
 	)
 
 	var before runtime.MemStats
@@ -150,10 +160,13 @@ func retentionCycle(
 	return prober, snap, before.HeapAlloc / 1024
 }
 
-// TestRunOnceReleasesPoolBeforeProbeReturns pins the lifetime of the
-// pre-dedupe pool. bodies is read below the probe only through len(), which
-// needs the length word alone; a full-slice read there — one added for a new
-// per-source metric, say — holds every source's nodes for the whole probe.
+type retentionOutcomeReporter struct{}
+
+func (retentionOutcomeReporter) Observe(stable.CycleReport)              {}
+func (retentionOutcomeReporter) ObserveError()                           {}
+func (retentionOutcomeReporter) ObserveOutcomes(*sourceoutcome.Snapshot) {}
+func (retentionOutcomeReporter) InvalidateOutcomes()                     {}
+
 func TestRunOnceReleasesPoolBeforeProbeReturns(t *testing.T) {
 	prober, snap, _ := retentionCycle(t, 200, 0, nil)
 
@@ -162,6 +175,9 @@ func TestRunOnceReleasesPoolBeforeProbeReturns(t *testing.T) {
 	}
 	if prober.sawFreed != 2 {
 		t.Errorf("source pools released during the probe: got %d of 2", prober.sawFreed)
+	}
+	if prober.sawRaw != 400 {
+		t.Errorf("original raw bodies retained by membership during probe: released %d of 400", prober.sawRaw)
 	}
 }
 

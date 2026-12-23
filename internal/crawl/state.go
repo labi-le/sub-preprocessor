@@ -1,7 +1,9 @@
 package crawl
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"slices"
@@ -34,7 +36,10 @@ type managedState struct {
 // per-source liveness streaks, the refused bulk-prune proposal, GitHub phase
 // memories (Repos, GitHub), and withdrawal history for managed sources.
 type state struct {
-	Productive map[string]channelState `json:"productive"`
+	SchemaVersion  int                      `json:"schema_version,omitempty"`
+	NextTransition uint64                   `json:"next_transition,omitempty"`
+	Sources        map[string]reserveRecord `json:"sources,omitempty"`
+	Productive     map[string]channelState  `json:"productive"`
 	// Managed is keyed by managed source URL and bounded by the corpus, not by
 	// time: ageManaged drops any record whose URL private.yaml no longer holds.
 	Managed map[string]managedState `json:"managed,omitempty"`
@@ -69,10 +74,7 @@ type state struct {
 	// exhaustive pass, and a search cursor is the only part of a discovery pass
 	// that is worth resuming.
 	GitHub ghCursor `json:"github,omitzero"`
-	// Probation is the withdrawal memory for managed sources, keyed by source
-	// NAME — the service outcome metric's source= label — counting consecutive
-	// published cycles with zero published nodes. sourceWithdrawals folds each
-	// reading and forgets records whose source leaves the file.
+	// Legacy exclusive-attribution evidence is decoded only to discard on migration.
 	Probation map[string]probationState `json:"probation,omitempty"`
 	// loadFailed marks state that stands in for a file loadState could not
 	// read or parse. saveState refuses to write it: the real file may hold
@@ -85,6 +87,73 @@ type state struct {
 	// at the Dead cap. Every mutating method sets it; saveState itself does not
 	// consult it, keeping the direct call (tests seeding a file) unconditional.
 	dirty bool
+}
+
+const lifecycleSchemaVersion = 1
+
+type sourceLifecycle string
+
+const (
+	sourceActive   sourceLifecycle = "active"
+	sourceReserved sourceLifecycle = "reserved"
+	sourceTrial    sourceLifecycle = "trial"
+)
+
+type reserveRecord struct {
+	Descriptor         source            `json:"descriptor"`
+	Lifecycle          sourceLifecycle   `json:"lifecycle"`
+	SourceID           string            `json:"source_id"`
+	ConfigGeneration   string            `json:"config_generation,omitempty"`
+	LastGeneration     string            `json:"last_generation,omitempty"`
+	LastCompletedAt    time.Time         `json:"last_completed_at,omitzero"`
+	ZeroStreak         int               `json:"zero_streak,omitempty"`
+	LastUsefulAt       time.Time         `json:"last_useful_at,omitzero"`
+	NextTrialAt        time.Time         `json:"next_trial_at,omitzero"`
+	AdmittedAt         time.Time         `json:"admitted_at,omitzero"`
+	LeaseDeadline      time.Time         `json:"lease_deadline,omitzero"`
+	LastRediscoveredAt time.Time         `json:"last_rediscovered_at,omitzero"`
+	Provenance         string            `json:"provenance,omitempty"`
+	Pending            *transitionIntent `json:"pending,omitempty"`
+}
+
+type transitionIntent struct {
+	ID                 uint64          `json:"id"`
+	Expected           source          `json:"expected"`
+	Desired            source          `json:"desired"`
+	From               sourceLifecycle `json:"from"`
+	To                 sourceLifecycle `json:"to"`
+	WantPresent        bool            `json:"want_present"`
+	Reason             string          `json:"reason"`
+	RecordedAt         time.Time       `json:"recorded_at"`
+	LeaseDeadline      time.Time       `json:"lease_deadline,omitzero"`
+	ExpectedDeadExpiry time.Time       `json:"expected_dead_expiry,omitzero"`
+}
+
+func (s *state) migrateLifecycle(pf privateFile, _ time.Time) error {
+	if s.loadFailed {
+		return errors.New("cannot migrate unreadable crawler state")
+	}
+	if s.SchemaVersion == lifecycleSchemaVersion {
+		return nil
+	}
+	if s.SchemaVersion != 0 {
+		return fmt.Errorf("unsupported crawler state schema %d", s.SchemaVersion)
+	}
+	// Exclusive-attribution evidence cannot establish shared usefulness.
+	records := make(map[string]reserveRecord)
+	for _, src := range pf.Subscriptions.Sources {
+		if !src.Managed || src.URL == "" || src.Body != "" {
+			continue
+		}
+		id := sourceIdentity(src)
+		records[id] = reserveRecord{Descriptor: src, Lifecycle: sourceActive, SourceID: id}
+	}
+	s.Sources = records
+	s.Probation = nil
+	s.NextTransition = 0
+	s.SchemaVersion = lifecycleSchemaVersion
+	s.dirty = true
+	return nil
 }
 
 // record marks a channel productive as of now, preserving its first-seen time.
@@ -245,104 +314,6 @@ type probationState struct {
 	Published uint64    `json:"published,omitempty"`
 	FirstSeen time.Time `json:"first_seen"`
 	LastLive  time.Time `json:"last_live,omitzero"`
-}
-
-// foldOutcome grows the barren streak when a published reading carries zero
-// published nodes and resets it when the source has useful nodes. A clock that
-// has not advanced is a re-read of the same snapshot, not a new observation.
-func (s *state) foldOutcome(name string, publishedNodes int, published uint64, now time.Time) (barren int) {
-	e, ok := s.Probation[name]
-	if !ok {
-		if published == 0 {
-			return 0
-		}
-		e.FirstSeen = now
-	} else if published <= e.Published {
-		return e.Barren
-	}
-	e.Published = published
-	if publishedNodes > 0 {
-		e.Barren = 0
-		e.LastLive = now
-	} else {
-		e.Barren++
-	}
-	if s.Probation == nil {
-		s.Probation = make(map[string]probationState, 1)
-	}
-	s.Probation[name] = e
-	s.dirty = true
-	return e.Barren
-}
-
-// dueVerdict carries the streak and valid-node count for the withdrawal log.
-type dueVerdict struct {
-	name   string
-	barren int
-	valid  int
-}
-
-// foldReading folds one service reading over names and returns those at the
-// probation window, longest-barren first. A source absent from the reading or
-// missing its published row is missing evidence, never a zero; a stale clock
-// advances nothing and condemns nothing.
-func (s *state) foldReading(managed map[string]string, reading outcomeReading, window int, now time.Time) []dueVerdict {
-	var due []dueVerdict
-	for name := range managed {
-		outcome, seen := reading.Sources[name]
-		if !seen || outcome.Published < 0 {
-			continue
-		}
-		prev, had := s.Probation[name]
-		barren := s.foldOutcome(name, outcome.Published, reading.Published, now)
-		if had && reading.Published <= prev.Published {
-			continue
-		}
-		if barren >= window {
-			due = append(due, dueVerdict{name: name, barren: barren, valid: outcome.Valid})
-		}
-	}
-	sort.Slice(due, func(i, j int) bool {
-		if due[i].barren != due[j].barren {
-			return due[i].barren > due[j].barren
-		}
-		return due[i].name < due[j].name
-	})
-	return due
-}
-
-// forgetProbation drops the records of the named sources. A source withdrawn
-// by sourceWithdrawals leaves private.yaml in the same cycle, and its record
-// must not survive the source: a rediscovery after the dead stamp expires
-// would otherwise re-enter probation carrying the old streak.
-func (s *state) forgetProbation(names ...string) {
-	changed := false
-	for _, name := range names {
-		if _, ok := s.Probation[name]; ok {
-			delete(s.Probation, name)
-			changed = true
-		}
-	}
-	if changed {
-		s.dirty = true
-	}
-}
-
-// pruneProbation drops the records of sources private.yaml no longer holds.
-// A record keyed by a name the file cannot mint again is residue nothing else
-// clears: a source that was withdrawn, retired or renamed would keep its
-// streak alive in the state file until a hand edit.
-func (s *state) pruneProbation(known map[string]string) {
-	changed := false
-	for name := range s.Probation {
-		if _, ok := known[name]; !ok {
-			delete(s.Probation, name)
-			changed = true
-		}
-	}
-	if changed {
-		s.dirty = true
-	}
 }
 
 // maxDead caps the remembered-dead memory. Dead is the one persisted map whose
@@ -639,7 +610,7 @@ func (s *state) seeds() []string {
 // is marked loadFailed, which makes saveState leave the file alone for the
 // rest of the cycle — a truncated file or an EACCES on the shared volume then
 // costs one degraded cycle instead of destroying the memory for good. A
-// genuinely corrupt file must be deleted by hand.
+// corrupt file requires coordinated state/config restoration.
 func loadState(path string, logger zerolog.Logger) state {
 	st := state{Productive: map[string]channelState{}}
 	if path == "" {
@@ -654,12 +625,21 @@ func loadState(path string, logger zerolog.Logger) state {
 		}
 		return st
 	}
+	if trimmed := bytes.TrimSpace(b); len(trimmed) == 0 || trimmed[0] != '{' {
+		logger.Error().Str("path", path).Msg("crawler state must be a JSON object; leaving it untouched")
+		return state{Productive: map[string]channelState{}, loadFailed: true}
+	}
 	if unmarshalErr := json.Unmarshal(b, &st); unmarshalErr != nil {
 		// Unmarshal may have filled part of st before failing; discard it
 		// rather than crawl on a half-decoded map.
 		logger.Error().Err(unmarshalErr).Str("path", path).
-			Msg("crawler state file is malformed; leaving it untouched, delete it to start over")
+			Msg("crawler state file is malformed; leaving it untouched, restore coordinated state/config backups")
 		return state{Productive: map[string]channelState{}, loadFailed: true}
+	}
+	if st.SchemaVersion != 0 && st.SchemaVersion != lifecycleSchemaVersion {
+		logger.Error().Int("schema_version", st.SchemaVersion).Str("path", path).
+			Msg("unsupported crawler state schema; leaving it untouched")
+		st.loadFailed = true
 	}
 	if st.Productive == nil {
 		st.Productive = map[string]channelState{}
@@ -674,6 +654,9 @@ const stateFileMode os.FileMode = 0o600
 // when path is empty or when the state is the stand-in for a file that could
 // not be read this cycle (see state.loadFailed).
 func saveState(path string, st state) error {
+	if st.SchemaVersion != 0 && st.SchemaVersion != lifecycleSchemaVersion {
+		return fmt.Errorf("unsupported crawler state schema %d", st.SchemaVersion)
+	}
 	if path == "" || st.loadFailed {
 		return nil
 	}

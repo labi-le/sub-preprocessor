@@ -194,8 +194,9 @@ type LogConfig struct {
 }
 
 type Config struct {
-	Log    LogConfig `yaml:"log"`
-	Server struct {
+	explicitEmptyPrivateSources bool
+	Log                         LogConfig `yaml:"log"`
+	Server                      struct {
 		Listen        string `yaml:"listen"`
 		MetricsListen string `yaml:"metrics_listen"`
 	} `yaml:"server"`
@@ -347,28 +348,28 @@ type AnnotateSpec struct {
 // configured country exclusions are the worker's input and travel through
 // Config.DeniedCountries instead.
 type IPFilterSpec struct {
-	Type         string
-	Provider     string
-	DenyPatterns []string
+	Type         string   `yaml:"type"`
+	Provider     string   `yaml:"provider"`
+	DenyPatterns []string `yaml:"denypatterns"`
 
 	// cidr. RefreshInterval is the defaulted duration; a Config built in code
 	// skips applyFilterDefaults and projects 0 here.
-	URLs            []string
-	FileType        fetch.FileType
-	RefreshInterval time.Duration
+	URLs            []string       `yaml:"urls"`
+	FileType        fetch.FileType `yaml:"filetype"`
+	RefreshInterval time.Duration  `yaml:"refreshinterval"`
 }
 
 // NodeFilterSpec is a parsed through-node (post-probe, stable) filter derived
 // from the unified filters list. The API configs are already merged
 // over the geoblock defaults; bandwidth carries the entry's params.
 type NodeFilterSpec struct {
-	Type      string
-	Bandwidth BandwidthConfig
-	Gemini    GeminiConfig
-	Claude    ClaudeConfig
-	ChatGPT   ChatGPTConfig
-	Tidal     TidalConfig
-	Deepl     DeeplConfig
+	Type      string          `yaml:"type"`
+	Bandwidth BandwidthConfig `yaml:"bandwidth"`
+	Gemini    GeminiConfig    `yaml:"gemini"`
+	Claude    ClaudeConfig    `yaml:"claude"`
+	ChatGPT   ChatGPTConfig   `yaml:"chatgpt"`
+	Tidal     TidalConfig     `yaml:"tidal"`
+	Deepl     DeeplConfig     `yaml:"deepl"`
 }
 
 // IPFilterSpecs returns the IP-stage filters (country/asn/cidr) in config
@@ -664,6 +665,32 @@ type privateConfig struct {
 	Subscriptions struct {
 		Sources []SubscriptionSource `yaml:"sources"`
 	} `yaml:"subscriptions"`
+}
+
+func (cfg *Config) ExplicitEmptyPrivateSources() bool {
+	return cfg.explicitEmptyPrivateSources
+}
+
+func explicitEmptyPrivateSources(b []byte) bool {
+	dec := yaml.NewDecoder(bytes.NewReader(b))
+	var doc yaml.Node
+	if dec.Decode(&doc) != nil || doc.Kind != yaml.DocumentNode || len(doc.Content) != 1 {
+		return false
+	}
+	var trailing yaml.Node
+	if !errors.Is(dec.Decode(&trailing), io.EOF) {
+		return false
+	}
+	root := doc.Content[0]
+	if root.Kind != yaml.MappingNode || root.Tag != "!!map" || len(root.Content) != 2 || root.Content[0].Kind != yaml.ScalarNode || root.Content[0].Tag != "!!str" || root.Content[0].Value != "subscriptions" {
+		return false
+	}
+	subs := root.Content[1]
+	if subs.Kind != yaml.MappingNode || subs.Tag != "!!map" || len(subs.Content) != 2 || subs.Content[0].Kind != yaml.ScalarNode || subs.Content[0].Tag != "!!str" || subs.Content[0].Value != "sources" {
+		return false
+	}
+	sources := subs.Content[1]
+	return sources.Kind == yaml.SequenceNode && sources.Tag == "!!seq" && len(sources.Content) == 0
 }
 
 func (cfg *Config) SubscriptionsEnabled() bool {
@@ -1164,6 +1191,7 @@ func Load(path string) (Config, error) {
 		if unmarshalErr := decodeStrict("private config", b, &priv); unmarshalErr != nil {
 			return Config{}, unmarshalErr
 		}
+		cfg.explicitEmptyPrivateSources = explicitEmptyPrivateSources(b)
 		cfg.Subscriptions.Sources = append(cfg.Subscriptions.Sources, priv.Subscriptions.Sources...)
 		// This is the only merge whose entries may carry the mark; each
 		// curated file refuses it as it loads, so position is not what
@@ -1822,6 +1850,9 @@ func (c *CheckConfig) validate() error {
 // a reload only swaps its CheckerSpec, so re-applying over a snapshot_path edit
 // would claim a reach the value does not have. StoresChanged warns instead.
 func SubscriptionsChanged(old, newCfg Config) bool {
+	if old.explicitEmptyPrivateSources != newCfg.explicitEmptyPrivateSources {
+		return true
+	}
 	o, n := old.Subscriptions, newCfg.Subscriptions
 	o.SnapshotPath, n.SnapshotPath = "", ""
 

@@ -167,7 +167,7 @@ func BenchmarkMerge(b *testing.B) {
 	bodies := benchSourceBodies() // built once
 	b.ReportAllocs()
 	for b.Loop() {
-		benchEntriesSink = Merge(bodies)
+		benchEntriesSink = Merge(bodies).Entries
 	}
 }
 
@@ -180,7 +180,7 @@ func BenchmarkMergeSSR(b *testing.B) {
 	bodies := benchMixedSourceBodies(benchSSRLine) // built once
 	b.ReportAllocs()
 	for b.Loop() {
-		benchEntriesSink = Merge(bodies)
+		benchEntriesSink = Merge(bodies).Entries
 	}
 }
 
@@ -398,7 +398,7 @@ func BenchmarkMergeMirrored(b *testing.B) {
 	bodies := benchMergeCorpus(true)
 	b.ReportAllocs()
 	for b.Loop() {
-		benchEntriesSink = Merge(bodies)
+		benchEntriesSink = Merge(bodies).Entries
 	}
 }
 
@@ -410,6 +410,6 @@ func BenchmarkMergeUnique(b *testing.B) {
 	bodies := benchMergeCorpus(false)
 	b.ReportAllocs()
 	for b.Loop() {
-		benchEntriesSink = Merge(bodies)
+		benchEntriesSink = Merge(bodies).Entries
 	}
 }

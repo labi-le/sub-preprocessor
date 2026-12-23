@@ -29,7 +29,7 @@ func TestBandwidthFilterApply(t *testing.T) {
 	}
 
 	f := &bandwidthFilter{minMbps: 10, check: check, logger: zerolog.Nop()}
-	kept, _ := f.apply(context.Background(), survivors, nil)
+	kept, _ := f.apply(context.Background(), survivors, nil, evidenceForSurvivors(survivors))
 	if len(kept) != 1 || kept[0].Label != "s-001" {
 		t.Fatalf("expected only s-001 kept, got %+v", kept)
 	}
@@ -41,14 +41,14 @@ func TestBandwidthFilterApply(t *testing.T) {
 
 	// minMbps=0: keep all reachable (no floor).
 	f3 := &bandwidthFilter{minMbps: 0, check: check, logger: zerolog.Nop()}
-	if kept3, _ := f3.apply(context.Background(), survivors, nil); len(kept3) != 2 {
+	if kept3, _ := f3.apply(context.Background(), survivors, nil, evidenceForSurvivors(survivors)); len(kept3) != 2 {
 		t.Fatalf("minMbps=0 keeps all reachable, got %d", len(kept3))
 	}
 
 	// cancelled ctx: no-op, survivors unchanged.
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	got, rep := f.apply(ctx, survivors, nil)
+	got, rep := f.apply(ctx, survivors, nil, evidenceForSurvivors(survivors))
 	if len(got) != len(survivors) {
 		t.Fatalf("cancelled ctx must pass survivors through, got %d", len(got))
 	}
@@ -168,11 +168,13 @@ func TestTidalFilterKeepsNoStore(t *testing.T) {
 			"s-002": {Server: "h2", Reachable: true, Verified: true},
 		}
 	}
-	kept, rep := tidal.apply(context.Background(),
-		[]Survivor{
-			{Entry: Entry{Label: "s-001", Addr: "h1:443"}},
-			{Entry: Entry{Label: "s-002", Addr: "h2:443"}},
-		}, nil)
+	kept, rep := tidal.apply(context.Background(), []Survivor{
+		{Entry: Entry{Label: "s-001", Addr: "h1:443"}},
+		{Entry: Entry{Label: "s-002", Addr: "h2:443"}},
+	}, nil, evidenceForSurvivors([]Survivor{
+		{Entry: Entry{Label: "s-001", Addr: "h1:443"}},
+		{Entry: Entry{Label: "s-002", Addr: "h2:443"}},
+	}))
 	if len(kept) != 1 || kept[0].Label != "s-002" || rep.Dropped["blocked"] != 1 {
 		t.Fatalf("blocked survivor must drop without a store: kept=%+v rep=%+v", kept, rep)
 	}
@@ -209,12 +211,15 @@ func TestDeeplFilterWritesTheStore(t *testing.T) {
 			"s-003": {Server: "h3", Reachable: true},
 		}
 	}
-	kept, rep := dl.apply(context.Background(),
-		[]Survivor{
-			{Entry: Entry{Label: "s-001", Addr: "h1:443"}},
-			{Entry: Entry{Label: "s-002", Addr: "h2:443"}},
-			{Entry: Entry{Label: "s-003", Addr: "h3:443"}},
-		}, nil)
+	kept, rep := dl.apply(context.Background(), []Survivor{
+		{Entry: Entry{Label: "s-001", Addr: "h1:443"}},
+		{Entry: Entry{Label: "s-002", Addr: "h2:443"}},
+		{Entry: Entry{Label: "s-003", Addr: "h3:443"}},
+	}, nil, evidenceForSurvivors([]Survivor{
+		{Entry: Entry{Label: "s-001", Addr: "h1:443"}},
+		{Entry: Entry{Label: "s-002", Addr: "h2:443"}},
+		{Entry: Entry{Label: "s-003", Addr: "h3:443"}},
+	}))
 	if len(kept) != 1 || kept[0].Label != "s-002" {
 		t.Fatalf("only verified acceptance may survive: kept=%+v", kept)
 	}
@@ -265,7 +270,7 @@ func TestApiFilterDropsSurvivorAbsentFromProxyMap(t *testing.T) {
 		return out
 	}
 	f := &apiFilter{filterName: "test", check: check, logger: zerolog.Nop()}
-	kept, rep := f.apply(context.Background(), survivors, proxies)
+	kept, rep := f.apply(context.Background(), survivors, proxies, evidenceForSurvivors(survivors))
 	if len(kept) != 2 {
 		t.Fatalf("expected s-001 and s-002 kept, got %+v", kept)
 	}
@@ -317,7 +322,7 @@ func TestApiFilterBatchBreakerKeepsSurvivorsOnWholeBatchUnreachable(t *testing.T
 		}
 	}
 	f := &apiFilter{filterName: "test", check: check, logger: zerolog.Nop()}
-	kept, rep := f.apply(context.Background(), threeSurvivors(), nil)
+	kept, rep := f.apply(context.Background(), threeSurvivors(), nil, evidenceForSurvivors(threeSurvivors()))
 	if len(kept) != 3 {
 		t.Fatalf("a disbelieved whole-batch unreachable verdict keeps every survivor: kept %d", len(kept))
 	}
@@ -349,7 +354,7 @@ func TestApiFilterBatchBreakerSkipsStoreOnWholeBatchBlocked(t *testing.T) {
 		}
 	}
 	f := &apiFilter{filterName: "test", check: check, store: store, logger: zerolog.Nop()}
-	kept, rep := f.apply(context.Background(), threeSurvivors(), nil)
+	kept, rep := f.apply(context.Background(), threeSurvivors(), nil, evidenceForSurvivors(threeSurvivors()))
 	if len(kept) != 3 {
 		t.Fatalf("a disbelieved whole-batch blocked verdict keeps every survivor: kept %d", len(kept))
 	}
@@ -385,7 +390,7 @@ func TestApiFilterBelievesPartialVerdict(t *testing.T) {
 		}
 	}
 	f := &apiFilter{filterName: "test", check: check, store: store, logger: zerolog.Nop()}
-	kept, rep := f.apply(context.Background(), threeSurvivors(), nil)
+	kept, rep := f.apply(context.Background(), threeSurvivors(), nil, evidenceForSurvivors(threeSurvivors()))
 	if len(kept) != 1 || kept[0].Label != "s-003" {
 		t.Fatalf("the live survivor must be kept, blocked ones dropped: %+v", kept)
 	}
@@ -420,7 +425,7 @@ func TestApiFilterKeepsUnverifiedWithoutDrop(t *testing.T) {
 		}
 	}
 	f := &apiFilter{filterName: "test", check: check, store: store, logger: zerolog.Nop()}
-	kept, rep := f.apply(context.Background(), threeSurvivors(), nil)
+	kept, rep := f.apply(context.Background(), threeSurvivors(), nil, evidenceForSurvivors(threeSurvivors()))
 	if len(kept) != 2 || kept[0].Label != "s-001" || kept[1].Label != "s-002" {
 		t.Fatalf("unverified nodes must be kept: %+v", kept)
 	}
@@ -454,7 +459,7 @@ func TestApiFilterCancelledCheckReportsNoCoverage(t *testing.T) {
 		}
 	}
 	f := &apiFilter{filterName: "test", check: check, logger: zerolog.Nop()}
-	kept, rep := f.apply(ctx, threeSurvivors(), nil)
+	kept, rep := f.apply(ctx, threeSurvivors(), nil, evidenceForSurvivors(threeSurvivors()))
 	if len(kept) != 3 {
 		t.Fatalf("a cancelled check keeps every survivor: kept %d", len(kept))
 	}
@@ -481,7 +486,7 @@ func TestGeminiFilterBatchBreakerKeepsSurvivors(t *testing.T) {
 		},
 	}
 	f := newTestGeminiFilter(gc)
-	kept, rep := f.apply(context.Background(), threeSurvivors(), nil)
+	kept, rep := f.apply(context.Background(), threeSurvivors(), nil, evidenceForSurvivors(threeSurvivors()))
 	if len(kept) != 3 {
 		t.Fatalf("a disbelieved batch keeps every survivor: kept %d", len(kept))
 	}
@@ -508,7 +513,7 @@ func TestBandwidthFilterBatchBreakerKeepsSurvivorsOnWholeBatchUnreachable(t *tes
 		}
 	}
 	f := &bandwidthFilter{minMbps: 0, check: check, logger: zerolog.Nop()}
-	kept, rep := f.apply(context.Background(), threeSurvivors(), nil)
+	kept, rep := f.apply(context.Background(), threeSurvivors(), nil, evidenceForSurvivors(threeSurvivors()))
 	if len(kept) != 3 {
 		t.Fatalf("a disbelieved batch keeps every survivor: kept %d", len(kept))
 	}
@@ -536,7 +541,7 @@ func TestBandwidthFilterBatchBreakerKeepsWholeBatchUnderTheFloor(t *testing.T) {
 		}
 	}
 	f := &bandwidthFilter{minMbps: 10, check: check, logger: zerolog.Nop()}
-	kept, rep := f.apply(context.Background(), threeSurvivors(), nil)
+	kept, rep := f.apply(context.Background(), threeSurvivors(), nil, evidenceForSurvivors(threeSurvivors()))
 	if len(kept) != 3 {
 		t.Fatalf("a disbelieved whole-batch slow verdict keeps every survivor: kept %d", len(kept))
 	}
@@ -598,7 +603,7 @@ func TestGeminiFilterCleanPassBooksNoDrop(t *testing.T) {
 	}
 	f := newTestGeminiFilter(gc)
 
-	kept, rep := f.apply(context.Background(), []Survivor{{Entry: Entry{Label: "s-001", Addr: "h1:443"}}}, nil)
+	kept, rep := f.apply(context.Background(), []Survivor{{Entry: Entry{Label: "s-001", Addr: "h1:443"}}}, nil, evidenceForSurvivors([]Survivor{{Entry: Entry{Label: "s-001", Addr: "h1:443"}}}))
 
 	if len(kept) != 1 {
 		t.Fatalf("a clean verdict keeps its node: kept %d", len(kept))
@@ -633,12 +638,12 @@ func TestGeminiFilterDisabledIsNotAGateThatRanClean(t *testing.T) {
 		outcomes: map[string]APIOutcome{"s-001": {Server: "h1", Reachable: true, Verified: true}},
 	}
 	f := newTestGeminiFilter(gc)
-	if _, rep := f.apply(context.Background(), survivors, nil); rep.State != FilterRan {
+	if _, rep := f.apply(context.Background(), survivors, nil, evidenceForSurvivors(survivors)); rep.State != FilterRan {
 		t.Fatalf("setup: an enabled gate must report FilterRan, got %v", rep.State)
 	}
 
 	gc.enabled = false
-	kept, rep := f.apply(context.Background(), survivors, nil)
+	kept, rep := f.apply(context.Background(), survivors, nil, evidenceForSurvivors(survivors))
 
 	if len(kept) != 1 {
 		t.Fatalf("a skipped gate passes survivors through: kept %d", len(kept))
@@ -767,16 +772,18 @@ func TestKeylessGateReachesTheReportAsAbsent(t *testing.T) {
 type dropLabelFilter map[string]bool
 
 func (f dropLabelFilter) apply(
-	_ context.Context, survivors []Survivor, _ map[string][]mihomo.Proxy,
+	_ context.Context, survivors []Survivor, _ map[string][]mihomo.Proxy, evidence *gateEvidence,
 ) ([]Survivor, FilterReport) {
 	rep := FilterReport{Name: "drop", In: len(survivors), Dropped: map[string]int{}}
 	kept := make([]Survivor, 0, len(survivors))
 	for _, s := range survivors {
 		if f[s.Label] {
+			evidence.record(s.Label, ConnectionFailed)
 			rep.Dropped[dropBlocked]++
 
 			continue
 		}
+		evidence.record(s.Label, ConnectionPassed)
 		kept = append(kept, s)
 	}
 	rep.Kept = len(kept)

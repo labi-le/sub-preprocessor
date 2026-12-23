@@ -22,11 +22,10 @@ the only consumer of the pipeline. The crawler reads `config/sources.yaml` and
 `CRAWL_CURATED` (a comma-separated list, default
 `/config/sources.yaml,/config/config.yaml`), for the NAMES its mint must not collide with
 (`curatedNames`, `internal/crawl/crawl.go:1354`) and the URLs it must not mirror (`curatedURLs`,
-`:1393`); it never crawls those entries and never writes either file. A
-missing file there is normal and silent, while a read or parse failure warns
-naming that file and the cycle goes on with the remaining paths — so it mints
-without that file's names and may collide with them, and denies without that
-file's URLs and may mirror a source already curated by hand as a managed entry.
+`:1393`); it never crawls those entries and never writes either file.
+The lifecycle commit separately requires every configured curated path to be
+readable and valid. Missing or malformed ownership input stops that commit;
+it cannot authorize rewriting a source owned by the operator.
 
 Unknown keys are rejected: `config.yaml` and both overlays decode with
 `yaml.KnownFields(true)`, so a typo fails the load naming the key instead of
@@ -37,6 +36,25 @@ deliberately so: `curatedFile` (`internal/crawl/crawl.go:1338`) decodes
 owns, so a crawler build holds no opinion about a schema that is not its. That
 is also why one struct reads both paths: `config.yaml` keeps its own sources
 under the same key.
+
+An empty merged source list on reload normally keeps the previous worker.
+The exception is an explicit private overlay whose entire single-document
+structure is `subscriptions.sources: []`, provided every source in the running
+worker was a managed URL with no inline body. This authorizes the all-reserved
+state: the existing checker accepts an empty spec and invalidates outcomes
+immediately, then accepts sources again when a trial is admitted. Missing,
+blank, null, truncated, extra-key, duplicate-key or trailing-document overlays
+cannot authorize emptiness. Loss of curated or inline sources is also refused.
+Startup with no sources still starts no checker and restores no stable snapshot.
+The loader records this provenance internally; it is not a YAML configuration
+key or part of the outcome policy digest.
+
+The explicit empty overlay is nested YAML, not a dotted key:
+
+```yaml
+subscriptions:
+  sources: []
+```
 
 Important keys:
 
@@ -78,25 +96,21 @@ The phase they configure is the crawler's GitHub discovery half
 (`internal/ghfind` + `internal/crawl/github.go`); the algorithm, the rate
 limits and the gotchas live in `docs/guides/github.md`.
 
-One `CRAWL_*` key does double duty and the coupling is load-bearing:
-`CRAWL_DEAD_TTL` (default `720h`; `0` disables the dead-URL memory — the full
-semantics live in `README.md`) is also the probation withdrawal's re-mint
-suppression. A source probation condemns is dropped from `private.yaml` AND
-dead-stamped with this same TTL (`withholdCondemned` calls `recordDead` with
-`Options.DeadTTL`), and `recordDead` records nothing when the TTL is
-non-positive — so `CRAWL_DEAD_TTL=0`, the documented off switch for the dead
-memory, silently removes the suppression too: the condemned source is dropped,
-but the next cycle that rediscovers it mints it back, oscillating in and out of
-the corpus every probation window. There is no separate stamp TTL for
-withdrawals; the two share the one key (`docs/guides/github.md`, probation).
+Managed URL sources use the JSON `/source-outcomes` contract, not Prometheus
+publication counters. Exact descriptor identity, shared connection usefulness,
+missing/unknown evidence and the 3-hour freshness window are documented in
+[github.md](github.md#shared-source-outcomes-and-reserve). Zero-based withdrawal
+moves a descriptor into durable reserve; it does not create a dead-URL stamp.
+`CRAWL_DEAD_TTL` (default `720h`, `0` disables) still controls definitive-death
+memory. A live dead stamp blocks a reserved source's trial, independently of
+its due time.
 
-Source probation applies to every managed URL source (Telegram and GitHub) and
-judges `stable_source_published_nodes`: a source with zero published nodes for
-`CRAWL_PROBATION` consecutive published service cycles is withdrawn. It reads
-the service exposition from `CRAWL_OUTCOMES` (`withholdCondemned` /
-`sourceWithdrawals` in `internal/crawl/probation.go`); hand-added entries and
-the inline aggregate are never folded. Both keys default to the compiled-in
-values below.
+These controls are environment variables, not YAML keys. Positive reserve
+interval and lease durations are required; trial budget and concurrency must be
+nonnegative, and a positive budget requires positive concurrency. Invalid or
+explicitly empty reserve values fail startup. Code callers must initialize
+these fields too: `crawl.New(opts, logger)` returns `(*Crawler, error)` after
+`Options.ValidateReserve`, not an unconditional crawler pointer.
 
 The credential has two sources: the `GITHUB_TOKEN` env var itself, or the
 file named by `GITHUB_TOKEN_FILE` (the agenix pattern `geoblock.gemini.key_file`
@@ -116,14 +130,22 @@ operator-provided token file may be absent without failing the cycle — and
 |`GITHUB_ACCEPT_PER_REPO`|`4`|files one repository may contribute|
 |`GITHUB_MIN_NOVEL`|`100`|endpoints a file must add to be minted|
 |`GITHUB_FRESH`|`504h`|how recently a repository must have been pushed|
-|`GITHUB_MAX_SOURCES`|`60`|GitHub-minted sources allowed to exist at once (150 until probation shipped)|
-|`CRAWL_OUTCOMES`|`http://sub-preprocessor:9090/metrics`|the service metrics endpoint source probation reads `stable_source_published_nodes` and `stable_last_success_timestamp_seconds` from, once per cycle|
-|`CRAWL_PROBATION`|`6`|consecutive published service cycles with zero published nodes before a managed source is withdrawn|
+|`GITHUB_MAX_SOURCES`|`60`|GitHub discovery source cap; trial admission has separate limits|
+|`CRAWL_OUTCOMES`|`http://sub-preprocessor:9090/source-outcomes`|Internal JSON evaluation endpoint; never point this at `/metrics`|
+|`CRAWL_PROBATION`|`6`|Conclusive zero observations before active-to-reserve selection; `0` disables that selection|
+|`CRAWL_RESERVE_INTERVAL`|`24h`|Delay before another reserve trial; must be positive|
+|`CRAWL_TRIAL_BUDGET`|`0`|New trial admissions per crawl cycle; `0` pauses admissions|
+|`CRAWL_TRIAL_MAX_CONCURRENT`|`2`|Concurrent trial slots, including pending admissions|
+|`CRAWL_TRIAL_LEASE`|`3h`|Bound on a trial; must be positive|
 |`GITHUB_CENSUS_TTL`|`6h`|how long a census is reused before rebuilding|
 |`GITHUB_CENSUS`|`/config/.crawler-census.bin`|census file path|
 |`GITHUB_CONCURRENCY`|`8`|parallel candidate fetches|
 
-The shipped compose service (`docker-compose.yaml`) sets `GITHUB_TOKEN_FILE`
-and pins `GITHUB_CENSUS` onto the writable config mount; every key it does not
-set runs at the default above, so the compose file can be read without
-re-deriving the table from `main.go`.
+The shipped Compose service pins the outcome URL and reserve durations, sets
+`CRAWL_PROBATION=0` and `CRAWL_TRIAL_BUDGET=0` for staged rollout and keeps
+concurrency at `2`. This differs from the compiled probation default of `6`.
+These switches do not pause liveness handling, pending-intent reconciliation
+or expired-trial removal. Stop the crawler for backup, manual source edits or
+rollback. `GITHUB_TOKEN_FILE` and `GITHUB_CENSUS` are also set in Compose.
+Recovery manifest requirements, coordinated backup and incompatible-state
+rollback are in [github.md](github.md#historical-recovery-and-staged-rollout).

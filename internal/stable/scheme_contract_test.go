@@ -444,7 +444,7 @@ func (c schemeContract) assertParsed(t *testing.T, payload []byte) {
 func (c schemeContract) assertMerged(t *testing.T, payload []byte) Entry {
 	t.Helper()
 
-	entries := Merge([]SourceBody{sourceNodes(payload)})
+	entries := Merge([]SourceBody{sourceNodes(payload)}).Entries
 	if len(entries) != 1 {
 		t.Fatalf("Merge(%q) = %d entries, want 1", c.line, len(entries))
 	}
@@ -547,7 +547,7 @@ func TestSchemeContractRejectsPortlessProxyLine(t *testing.T) {
 			if nodes != 0 || rejected != 1 {
 				t.Fatalf("Parse(%q) = %d nodes, %d rejected; want 0, 1", line, nodes, rejected)
 			}
-			if entries := Merge([]SourceBody{sourceNodes(payload)}); len(entries) != 0 {
+			if entries := Merge([]SourceBody{sourceNodes(payload)}).Entries; len(entries) != 0 {
 				t.Fatalf("Merge(%q) = %d entries, want 0: %+v", line, len(entries), entries)
 			}
 		})
@@ -573,7 +573,7 @@ func TestSchemeContractWireguardConvertsToNothing(t *testing.T) {
 	const wgLine = "wireguard://ZGVhZGJlZWZkZWFkYmVlZg@1.2.3.20:51820?reserved=0,0,0#" + contractOriginName
 	vlessLine := "vless://" + contractUUID + "@1.2.3.21:443?encryption=none&security=tls&type=tcp#" + contractOriginName
 
-	entries := Merge([]SourceBody{sourceNodes([]byte(wgLine + "\n" + vlessLine + "\n"))})
+	entries := Merge([]SourceBody{sourceNodes([]byte(wgLine + "\n" + vlessLine + "\n"))}).Entries
 	if len(entries) != 2 {
 		t.Fatalf("Merge = %d entries, want 2 (wireguard is parsed, not rejected): %+v", len(entries), entries)
 	}
@@ -622,7 +622,7 @@ func TestSchemeContractSSRSurvivesRelabelFragmentFree(t *testing.T) {
 		t.Fatalf("fixture %q carries no fragment, so it proves nothing", line)
 	}
 
-	entries := Merge([]SourceBody{sourceNodes([]byte(line + "\n"))})
+	entries := Merge([]SourceBody{sourceNodes([]byte(line + "\n"))}).Entries
 	if len(entries) != 1 {
 		t.Fatalf("Merge = %d entries, want 1", len(entries))
 	}

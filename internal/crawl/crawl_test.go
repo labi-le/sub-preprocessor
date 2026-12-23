@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"html"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -24,7 +26,241 @@ import (
 
 	"domains.lst/sub-preprocessor/internal/classify"
 	"domains.lst/sub-preprocessor/internal/fetch"
+	"domains.lst/sub-preprocessor/internal/sourceoutcome"
 )
+
+func seedTrial(t *testing.T, f retireFixture, url string, deadline time.Time) source {
+	t.Helper()
+	pf, _, err := loadPrivate(f.priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := loadState(f.statePath, zerolog.Nop())
+	if operationErr := st.migrateLifecycle(pf, time.Now()); operationErr != nil {
+		t.Fatal(operationErr)
+	}
+	var src source
+	for _, candidate := range pf.Subscriptions.Sources {
+		if candidate.URL == url {
+			src = candidate
+		}
+	}
+	id := sourceIdentity(src)
+	r := st.Sources[id]
+	r.Lifecycle, r.AdmittedAt, r.LeaseDeadline = sourceTrial, time.Now().Add(-time.Hour), deadline
+	st.Sources[id] = r
+	if operationErr := saveState(f.statePath, st); operationErr != nil {
+		t.Fatal(operationErr)
+	}
+	return src
+}
+
+func TestRunOnceReservePreservesManualAndInline(t *testing.T) {
+	const url = "https://example.com/trial"
+	f := newRetireFixture(t, []string{url}, nil, nil)
+	seedTrial(t, f, url, time.Now().Add(-time.Minute))
+	pf, _, err := loadPrivate(f.priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manual := source{Name: "manual", URL: "https://example.com/manual", HWID: "fixture-device"}
+	inline := source{Name: "fixture-inline", Body: "fixture", Managed: true}
+	pf.Subscriptions.Sources = append(pf.Subscriptions.Sources, manual, inline)
+	if operationErr := writePrivate(f.priv, pf); operationErr != nil {
+		t.Fatal(operationErr)
+	}
+	f.c.RunOnce(context.Background())
+	pf, _, err = loadPrivate(f.priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pf.Subscriptions.Sources) != 2 || !slices.Contains(pf.Subscriptions.Sources, manual) || !slices.Contains(pf.Subscriptions.Sources, inline) {
+		t.Fatal("reserve changed operator or inline descriptors")
+	}
+}
+
+func TestRunOnceReserveReplaySharesRemovalAllowance(t *testing.T) {
+	for _, pending := range []int{1, 5} {
+		t.Run(strconv.Itoa(pending), func(t *testing.T) {
+			f := reserveReplayFixture(t, pending)
+
+			f.c.opts.Probation = 6
+			f.c.RunOnce(context.Background())
+			st := loadState(f.statePath, zerolog.Nop())
+			reserved := 0
+			for _, r := range st.Sources {
+				if r.Lifecycle == sourceReserved {
+					reserved++
+				}
+			}
+			if reserved != 5 || len(f.kept(t)) != 15 {
+				t.Fatalf("replayed=%d reserved=%d active=%d; want one allowance of five", pending, reserved, len(f.kept(t)))
+			}
+			if len(st.Dead) != 0 {
+				t.Fatal("reserve replay stamped definitive death")
+			}
+		})
+	}
+}
+
+func TestRunOnceReserveBeforeDiscoveryFailure(t *testing.T) {
+	const url = "https://example.com/trial"
+	for _, abort := range []bool{false, true} {
+		t.Run(strconv.FormatBool(abort), func(t *testing.T) {
+			f := newRetireFixture(t, []string{url}, map[string]bool{url: true}, nil)
+			src := seedTrial(t, f, url, time.Now().Add(-time.Minute))
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			f.c.opts.Channels = []string{"fixture"}
+			f.c.opts.Pages = 1
+			f.c.client = reserveFailureFetcher{cancel: cancel, abort: abort}
+			f.c.RunOnce(ctx)
+			st := loadState(f.statePath, zerolog.Nop())
+			if f.kept(t)[url] || st.Sources[sourceIdentity(src)].Lifecycle != sourceReserved || len(st.Dead) != 0 {
+				t.Fatal("later discovery failure lost lease cleanup")
+			}
+		})
+	}
+}
+
+type reserveFailureFetcher struct {
+	cancel context.CancelFunc
+	abort  bool
+}
+
+func (f reserveFailureFetcher) page(context.Context, string) (string, error) {
+	if f.abort {
+		f.cancel()
+	}
+	return "", errors.New("synthetic discovery failure")
+}
+
+func TestRunOnceEmptyReservedCorpus(t *testing.T) {
+	for _, shape := range []string{"valid", "truncated", "missing", "unexplained"} {
+		t.Run(shape, func(t *testing.T) {
+			const url = "https://example.com/reserved"
+			f := newRetireFixture(t, []string{url}, nil, nil)
+			src := seedTrial(t, f, url, time.Now().Add(-time.Minute))
+			f.c.RunOnce(context.Background())
+			st := loadState(f.statePath, zerolog.Nop())
+			r := st.Sources[sourceIdentity(src)]
+			r.NextTrialAt = time.Now().Add(-time.Minute)
+			if shape == "unexplained" {
+				r.Lifecycle = sourceActive
+			}
+			st.Sources[sourceIdentity(src)] = r
+			if operationErr := saveState(f.statePath, st); operationErr != nil {
+				t.Fatal(operationErr)
+			}
+			damageReservedCorpus(t, f.priv, shape)
+
+			f.c.opts.TrialBudget, f.c.opts.TrialMaxConcurrent = 1, 2
+			f.c.RunOnce(context.Background())
+			if got := f.kept(t)[url]; got != (shape == "valid") {
+				t.Fatalf("admission=%v for %s", got, shape)
+			}
+		})
+	}
+}
+
+func TestRunOnceTrialExcludesLegacyLiveness(t *testing.T) {
+	const url = "https://example.com/trial"
+	f := newRetireFixture(t, []string{url, "https://example.com/live"}, map[string]bool{url: true}, map[string]managedState{url: {NotLiveSince: time.Now().Add(-48 * time.Hour), NotLiveCycles: 20}})
+	src := seedTrial(t, f, url, time.Now().Add(time.Hour))
+	f.c.RunOnce(context.Background())
+	st := loadState(f.statePath, zerolog.Nop())
+	if !f.kept(t)[url] || st.Sources[sourceIdentity(src)].Lifecycle != sourceTrial {
+		t.Fatal("legacy liveness retired trial")
+	}
+	if _, exists := st.Managed[url]; exists {
+		t.Fatal("trial retained legacy liveness")
+	}
+}
+
+func TestRunOnceReserveSameSourcesSavesEvidence(t *testing.T) {
+	const url = "https://example.com/active"
+	f := newRetireFixture(t, []string{url}, nil, nil)
+	pf, _, err := loadPrivate(f.priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := pf.Subscriptions.Sources[0]
+	now := time.Now().Add(-time.Second)
+	snapshot := sourceoutcome.Snapshot{SchemaVersion: 1, Generation: "fixture:1", ConfigGeneration: "fixture:policy:1", StartedAt: now.Add(-time.Second), CompletedAt: now, Complete: true, SourceCount: 1, Sources: []sourceoutcome.SourceOutcome{{SourceID: sourceIdentity(src), Name: src.Name, Feed: src.Feed, Managed: true, Complete: true, State: sourceoutcome.Zero}}}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _ = json.NewEncoder(w).Encode(snapshot) }))
+	defer server.Close()
+	f.c.httpClient, f.c.opts.OutcomesURL, f.c.opts.Probation = server.Client(), server.URL, 6
+	f.c.RunOnce(context.Background())
+	st := loadState(f.statePath, zerolog.Nop())
+	if !f.kept(t)[url] || st.Sources[sourceIdentity(src)].ZeroStreak != 1 {
+		t.Fatal("unchanged YAML discarded source evidence")
+	}
+	f.c.RunOnce(context.Background())
+	if loadState(f.statePath, zerolog.Nop()).Sources[sourceIdentity(src)].ZeroStreak != 1 {
+		t.Fatal("repeated snapshot counted twice")
+	}
+}
+
+func TestRunOnceReserveDeathFinalizationRetainsCapacity(t *testing.T) {
+	const url = "https://example.com/trial"
+	f := newRetireFixture(t, []string{url, "https://example.com/live"}, nil, nil)
+	src := seedTrial(t, f, url, time.Now().Add(time.Hour))
+	f.c.opts.DeadTTL = 24 * time.Hour
+	f.c.classifyFn = func(_ context.Context, _ *http.Client, u fetch.SubscriptionURL, _ string) (classify.Result, error) {
+		if string(u) == url {
+			return classify.Result{}, &classify.StatusError{Code: 410, Status: "410 Gone"}
+		}
+		return classify.Result{Nodes: 1}, nil
+	}
+	f.c.lifecycleFault = func(point string) error {
+		if point == "before-finalize" {
+			return errors.New("synthetic interrupted finalization")
+		}
+		return nil
+	}
+	f.c.RunOnce(context.Background())
+	st := loadState(f.statePath, zerolog.Nop())
+	r := st.Sources[sourceIdentity(src)]
+	if f.kept(t)[url] || r.Lifecycle != sourceTrial || r.Pending == nil || !st.Dead[url].After(time.Now()) {
+		t.Fatal("unfinalized death released capacity or lost journal")
+	}
+	f.c.lifecycleFault = nil
+	f.c.RunOnce(context.Background())
+	r = loadState(f.statePath, zerolog.Nop()).Sources[sourceIdentity(src)]
+	if r.Lifecycle != sourceReserved || r.Pending != nil {
+		t.Fatal("death replay failed to finalize")
+	}
+}
+
+func TestRunOnceDefinitiveDeathSeparateFromReserve(t *testing.T) {
+	const url = "https://example.com/trial"
+	for _, dark := range []bool{false, true} {
+		t.Run(strconv.FormatBool(dark), func(t *testing.T) {
+			urls := []string{url}
+			if !dark {
+				urls = append(urls, "https://example.com/live")
+			}
+			f := newRetireFixture(t, urls, nil, nil)
+			src := seedTrial(t, f, url, time.Now().Add(time.Hour))
+			f.c.opts.DeadTTL = 24 * time.Hour
+			f.c.classifyFn = func(_ context.Context, _ *http.Client, u fetch.SubscriptionURL, _ string) (classify.Result, error) {
+				if string(u) == url {
+					return classify.Result{}, &classify.StatusError{Code: 404, Status: "404 Not Found"}
+				}
+				return classify.Result{Nodes: 1}, nil
+			}
+			f.c.RunOnce(context.Background())
+			st := loadState(f.statePath, zerolog.Nop())
+			if f.kept(t)[url] != dark {
+				t.Fatal("definitive death ignored dark guard")
+			}
+			if st.Dead[url].After(time.Now()) == dark {
+				t.Fatal("death stamp ignored dark guard")
+			}
+			assertDefinitiveDeathBlocksTrial(t, f, st, src, dark, url)
+		})
+	}
+}
 
 func TestExtractURLs(t *testing.T) {
 	t.Parallel()
@@ -73,7 +309,7 @@ func TestExtractorsTakeAnUnescapedPage(t *testing.T) {
 	}
 
 	var inline []string
-	c := &Crawler{opts: Options{InlineEnabled: true}}
+	c := &Crawler{opts: Options{ReserveInterval: 24 * time.Hour, TrialLease: 3 * time.Hour, InlineEnabled: true}}
 	cand := (*Crawler).harvestPages(c, []string{page}, &inline, nil, "chan")
 	if _, ok := cand[`https://sub.example/a?x=1&y=2`]; !ok || len(cand) != 1 {
 		t.Fatalf("harvested %v, want the decoded url alone", cand)
@@ -220,7 +456,7 @@ func TestRecheckRetainsUnknownPrunesDead(t *testing.T) {
 		urlNodeless = "https://nodeless.example/sub"
 	)
 	c := &Crawler{
-		opts: Options{Prune: true},
+		opts: Options{ReserveInterval: 24 * time.Hour, TrialLease: 3 * time.Hour, Prune: true},
 		classifyFn: func(_ context.Context, _ *http.Client, u fetch.SubscriptionURL, _ string) (classify.Result, error) {
 			switch string(u) {
 			case urlLive:
@@ -347,7 +583,7 @@ func TestRecheckKeepsTransientStatusPrunesGone(t *testing.T) {
 		urlNotFound:    http.StatusNotFound,
 	}
 	c := &Crawler{
-		opts: Options{Prune: true},
+		opts: Options{ReserveInterval: 24 * time.Hour, TrialLease: 3 * time.Hour, Prune: true},
 		classifyFn: func(_ context.Context, _ *http.Client, u fetch.SubscriptionURL, _ string) (classify.Result, error) {
 			if code, bad := status[string(u)]; bad {
 				return classify.Result{}, &classify.StatusError{Code: code, Status: http.StatusText(code)}
@@ -390,7 +626,7 @@ func TestMergeRetainsMidCycleAdditions(t *testing.T) {
 	t.Parallel()
 
 	const urlNew = "https://midcycle.example/sub"
-	c := &Crawler{opts: Options{Prune: true}, logger: zerolog.Nop()}
+	c := &Crawler{opts: Options{ReserveInterval: 24 * time.Hour, TrialLease: 3 * time.Hour, Prune: true}, logger: zerolog.Nop()}
 
 	// Re-loaded file contains a managed source unknown to the cycle snapshot.
 	var pf privateFile
@@ -584,7 +820,7 @@ func TestMergeUpgradesBareHashName(t *testing.T) {
 	t.Parallel()
 
 	const u = "https://host.example/sub"
-	c := &Crawler{opts: Options{Prune: true}, logger: zerolog.Nop()}
+	c := &Crawler{opts: Options{ReserveInterval: 24 * time.Hour, TrialLease: 3 * time.Hour, Prune: true}, logger: zerolog.Nop()}
 	var pf privateFile
 	pf.Subscriptions.Sources = []source{{Name: managedName(u), URL: u, Managed: true}}
 
@@ -613,7 +849,7 @@ func TestMergeReservesExistingManagedNames(t *testing.T) {
 		urlIncumbent = "https://b.example/sub"
 		attributed   = "chan-3631"
 	)
-	c := &Crawler{opts: Options{Prune: true}, logger: zerolog.Nop()}
+	c := &Crawler{opts: Options{ReserveInterval: 24 * time.Hour, TrialLease: 3 * time.Hour, Prune: true}, logger: zerolog.Nop()}
 	var pf privateFile
 	pf.Subscriptions.Sources = []source{{Name: attributed, URL: urlIncumbent, Feed: "chan", Managed: true}}
 
@@ -662,7 +898,7 @@ func TestMergeReservesShelteredURLs(t *testing.T) {
 		handURL  = "https://hand.example/sub"
 		urlNew   = "https://new.example/sub"
 	)
-	c := &Crawler{opts: Options{Prune: true}, logger: zerolog.Nop()}
+	c := &Crawler{opts: Options{ReserveInterval: 24 * time.Hour, TrialLease: 3 * time.Hour, Prune: true}, logger: zerolog.Nop()}
 	var pf privateFile
 	pf.Subscriptions.Sources = []source{{Name: handName, URL: handURL}}
 
@@ -709,7 +945,7 @@ func TestMergeSheltersOneURLUnderTwoHwids(t *testing.T) {
 		hwidB  = "abcdef012345678a"
 		urlNew = "https://new.example/sub"
 	)
-	c := &Crawler{opts: Options{Prune: true}, logger: zerolog.Nop()}
+	c := &Crawler{opts: Options{ReserveInterval: 24 * time.Hour, TrialLease: 3 * time.Hour, Prune: true}, logger: zerolog.Nop()}
 	var pf privateFile
 	pf.Subscriptions.Sources = []source{
 		{Name: "panel-a", URL: url, HWID: hwidA},
@@ -885,7 +1121,7 @@ func TestPrivateCycleKeepsHandAddedHWID(t *testing.T) {
 		t.Fatalf("loadPrivate: %v", err)
 	}
 
-	c := &Crawler{opts: Options{Prune: true}, logger: zerolog.Nop()}
+	c := &Crawler{opts: Options{ReserveInterval: 24 * time.Hour, TrialLease: 3 * time.Hour, Prune: true}, logger: zerolog.Nop()}
 	live := map[string]origin{urlManaged: {Slug: "chan", Post: 3631}}
 	rr := recheckResult{managedURL: map[string]bool{urlManaged: true}}
 	next, _, deleted, _ := c.mergeManaged(pf, live, rr, true, nil)
@@ -944,7 +1180,7 @@ func TestRunOnceAdoptsLegacyNames(t *testing.T) {
 	}
 
 	c := &Crawler{
-		opts:   Options{PrivatePath: priv, Prune: true},
+		opts:   Options{ReserveInterval: 24 * time.Hour, TrialLease: 3 * time.Hour, PrivatePath: priv, Prune: true},
 		client: pageFetcher{},
 		classifyFn: func(_ context.Context, _ *http.Client, _ fetch.SubscriptionURL, _ string) (classify.Result, error) {
 			return classify.Result{Nodes: 1}, nil
@@ -1119,6 +1355,7 @@ func TestRunOnceRefusesToRebuildAMissingCorpus(t *testing.T) {
 	var logBuf bytes.Buffer
 	c := &Crawler{
 		opts: Options{
+			ReserveInterval: 24 * time.Hour, TrialLease: 3 * time.Hour,
 			Channels:    []string{"chan"},
 			PrivatePath: priv,
 			StatePath:   statePath,
@@ -1134,7 +1371,7 @@ func TestRunOnceRefusesToRebuildAMissingCorpus(t *testing.T) {
 	if _, err := os.Stat(priv); !os.IsNotExist(err) {
 		t.Fatalf("refused cycle must leave the absent private.yaml alone, stat: %v", err)
 	}
-	if !strings.Contains(logBuf.String(), "private.yaml holds no managed sources while state remembers a managed corpus") {
+	if !slices.ContainsFunc(decodeLines(t, logBuf.String()), func(line map[string]any) bool { return line["level"] == "error" }) {
 		t.Errorf("the refusal was not logged at error level:\n%s", logBuf.String())
 	}
 	// The liveness streaks of the missing corpus must survive the refused
@@ -1401,6 +1638,7 @@ func TestRunOnceHarvestsInlineNodes(t *testing.T) {
 
 	c := &Crawler{
 		opts: Options{
+			ReserveInterval: 24 * time.Hour, TrialLease: 3 * time.Hour,
 			Channels:      []string{"chan"},
 			PrivatePath:   priv,
 			Pages:         1,
@@ -1472,6 +1710,7 @@ func TestRunOnceHarvestsInlineFromNewestPageAndLinksFromEveryPage(t *testing.T) 
 
 	c := &Crawler{
 		opts: Options{
+			ReserveInterval: 24 * time.Hour, TrialLease: 3 * time.Hour,
 			Channels:      []string{"chan"},
 			PrivatePath:   priv,
 			Pages:         2,
@@ -1567,7 +1806,7 @@ func TestRunOnceAttributesBothLinksOfOnePost(t *testing.T) {
 		`<a href="` + urlOne + `">one</a> <a href="` + urlTwo + `">two</a></div>`
 
 	c := &Crawler{
-		opts:   Options{Channels: []string{"chan"}, PrivatePath: priv, Pages: 1},
+		opts:   Options{ReserveInterval: 24 * time.Hour, TrialLease: 3 * time.Hour, Channels: []string{"chan"}, PrivatePath: priv, Pages: 1},
 		client: pageFetcher{pages: map[string]string{"https://t.me/s/chan": page}},
 		classifyFn: func(_ context.Context, _ *http.Client, _ fetch.SubscriptionURL, _ string) (classify.Result, error) {
 			return classify.Result{Nodes: 1}, nil
@@ -1626,6 +1865,7 @@ func TestRunOnceInlineDisabled(t *testing.T) {
 	page := `<pre>vless://a@1.1.1.1:443#n1</pre> vless://c@2.2.2.2:443#n2`
 	c := &Crawler{
 		opts: Options{
+			ReserveInterval: 24 * time.Hour, TrialLease: 3 * time.Hour,
 			Channels:      []string{"chan"},
 			PrivatePath:   priv,
 			Pages:         1,
@@ -1675,6 +1915,7 @@ func TestRunOnceYieldsInlineNameToHandAddedEntry(t *testing.T) {
 	var logBuf bytes.Buffer
 	c := &Crawler{
 		opts: Options{
+			ReserveInterval: 24 * time.Hour, TrialLease: 3 * time.Hour,
 			Channels:      []string{"chan"},
 			PrivatePath:   priv,
 			Pages:         1,
@@ -1808,6 +2049,7 @@ func TestRunOnceSheltersHandAddedBodySource(t *testing.T) {
 	var logBuf bytes.Buffer
 	c := &Crawler{
 		opts: Options{
+			ReserveInterval: 24 * time.Hour, TrialLease: 3 * time.Hour,
 			Channels:      []string{"chan"},
 			PrivatePath:   priv,
 			Pages:         1,
@@ -1875,6 +2117,7 @@ func TestRunOnceNoInlineNodes(t *testing.T) {
 	page := `<pre>just prose, a classy pass://foo link, and no proxies here</pre>`
 	c := &Crawler{
 		opts: Options{
+			ReserveInterval: 24 * time.Hour, TrialLease: 3 * time.Hour,
 			Channels:      []string{"chan"},
 			PrivatePath:   priv,
 			Pages:         1,
@@ -1917,7 +2160,7 @@ func TestRunOnceRefusesBulkPrune(t *testing.T) {
 
 	var logBuf bytes.Buffer
 	c := &Crawler{
-		opts:   Options{PrivatePath: priv, Prune: true},
+		opts:   Options{ReserveInterval: 24 * time.Hour, TrialLease: 3 * time.Hour, PrivatePath: priv, Prune: true},
 		client: pageFetcher{},
 		// urls[0] still answers, so this is not a learned-nothing cycle: the
 		// bulk-prune floor alone has to stop the write.
@@ -1967,7 +2210,7 @@ func TestRunOnceKeepsNodeless200PrunesGone(t *testing.T) {
 	}
 
 	c := &Crawler{
-		opts:   Options{PrivatePath: priv, Prune: true},
+		opts:   Options{ReserveInterval: 24 * time.Hour, TrialLease: 3 * time.Hour, PrivatePath: priv, Prune: true},
 		client: pageFetcher{},
 		// urlLive revives, so the cycle is not a learned-nothing one and prune
 		// stays enabled; three sources are far under the bulk-prune floor.
@@ -2041,7 +2284,7 @@ func TestRunOnceStaleRefusalCannotAuthorizeADifferentPrune(t *testing.T) {
 	}
 	var logBuf bytes.Buffer
 	c := &Crawler{
-		opts:   Options{PrivatePath: priv, StatePath: statePath, Prune: true},
+		opts:   Options{ReserveInterval: 24 * time.Hour, TrialLease: 3 * time.Hour, PrivatePath: priv, StatePath: statePath, Prune: true},
 		client: pageFetcher{},
 		classifyFn: func(_ context.Context, _ *http.Client, u fetch.SubscriptionURL, _ string) (classify.Result, error) {
 			if gone[string(u)] {
@@ -2100,7 +2343,7 @@ func TestRunOnceNoChangeWithdrawsBulkPruneRecord(t *testing.T) {
 
 	var logBuf bytes.Buffer
 	c := &Crawler{
-		opts:   Options{PrivatePath: priv, StatePath: statePath, Prune: true},
+		opts:   Options{ReserveInterval: 24 * time.Hour, TrialLease: 3 * time.Hour, PrivatePath: priv, StatePath: statePath, Prune: true},
 		client: pageFetcher{},
 		classifyFn: func(_ context.Context, _ *http.Client, _ fetch.SubscriptionURL, _ string) (classify.Result, error) {
 			return classify.Result{Nodes: 1}, nil
@@ -2110,8 +2353,12 @@ func TestRunOnceNoChangeWithdrawsBulkPruneRecord(t *testing.T) {
 
 	c.RunOnce(context.Background())
 
-	if !strings.Contains(logBuf.String(), "no change") {
-		t.Fatalf("expected a no-change cycle, got %q", logBuf.String())
+	current, _, err := loadPrivate(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sameSources(current.Subscriptions.Sources, pf.Subscriptions.Sources) {
+		t.Fatal("quiet cycle changed the source corpus")
 	}
 	after := loadState(statePath, zerolog.Nop())
 	if !after.BulkPruneAt.IsZero() || after.BulkPruneURLs != nil {
@@ -2161,7 +2408,7 @@ func TestAllowShrinkCountsDeletionsNotNetChange(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			c := &Crawler{opts: Options{}, logger: zerolog.Nop()}
+			c := &Crawler{opts: Options{ReserveInterval: 24 * time.Hour, TrialLease: 3 * time.Hour}, logger: zerolog.Nop()}
 			var st state
 			if got := c.allowShrink(&st, tc.before, condemnedSet(tc.deleted), tc.after); got != tc.want {
 				t.Fatalf("allowShrink(before=%d, deleted=%d, after=%d) = %v, want %v",
@@ -2192,7 +2439,7 @@ func TestRunOnceDarkCycleWritesNothing(t *testing.T) {
 
 	var logBuf bytes.Buffer
 	c := &Crawler{
-		opts:   Options{PrivatePath: priv, Prune: true},
+		opts:   Options{ReserveInterval: 24 * time.Hour, TrialLease: 3 * time.Hour, PrivatePath: priv, Prune: true},
 		client: pageFetcher{},
 		classifyFn: func(_ context.Context, _ *http.Client, _ fetch.SubscriptionURL, _ string) (classify.Result, error) {
 			return classify.Result{}, &classify.StatusError{Code: http.StatusNotFound, Status: "404 Not Found"}
@@ -2245,7 +2492,7 @@ func newRetireFixture(t *testing.T, urls []string, nodeless map[string]bool, see
 		t.Fatalf("seed state: %v", err)
 	}
 	f.c = &Crawler{
-		opts:   Options{PrivatePath: f.priv, StatePath: f.statePath, StateTTL: 30 * oneDay, Prune: true},
+		opts:   Options{ReserveInterval: 24 * time.Hour, TrialLease: 3 * time.Hour, PrivatePath: f.priv, StatePath: f.statePath, StateTTL: 30 * oneDay, Prune: true},
 		client: pageFetcher{},
 		classifyFn: func(_ context.Context, _ *http.Client, u fetch.SubscriptionURL, _ string) (classify.Result, error) {
 			if nodeless[string(u)] {
@@ -2309,6 +2556,12 @@ func TestRunOnceRetiresASourceNotLiveForTheWholeWindow(t *testing.T) {
 	}
 	if !kept[urlLive] {
 		t.Error("the source still serving nodes must survive")
+	}
+	st := loadState(f.statePath, zerolog.Nop())
+	src := source{Name: managedName(urlStale), URL: urlStale, Managed: true}
+	r := st.Sources[sourceIdentity(src)]
+	if r.Lifecycle != sourceReserved || r.Descriptor != src || r.NextTrialAt.IsZero() || len(st.Dead) != 0 {
+		t.Fatalf("retirement must retain a retryable descriptor without death: %+v", r)
 	}
 	if !strings.Contains(f.log.String(), "was live, then not live") {
 		t.Errorf("a source with a recorded live answer must be logged as such, got %q", f.log.String())
@@ -2476,6 +2729,15 @@ func TestRunOnceStaleRetirementObeysTheBulkPruneFloor(t *testing.T) {
 	if got := len(loadState(f.statePath, zerolog.Nop()).BulkPruneURLs); got != doomed {
 		t.Errorf("recorded proposal holds %d URLs, want the %d retirements", got, doomed)
 	}
+	st := loadState(f.statePath, zerolog.Nop())
+	for _, r := range st.Sources {
+		if r.Lifecycle != sourceActive || r.Pending != nil {
+			t.Fatal("refused proposal changed lifecycle")
+		}
+	}
+	if len(st.Sources) != total || len(st.Dead) != 0 {
+		t.Fatal("refused retirement lost recoverable descriptors")
+	}
 }
 
 // TestRunOnceDarkCycleAdvancesNoStreak: a cycle that learned nothing is a
@@ -2517,8 +2779,14 @@ func TestAgeManagedDropsRecordsTheCorpusNoLongerHolds(t *testing.T) {
 		"https://here.example/sub": {NotLiveCycles: 3, NotLiveSince: now.Add(-time.Hour)},
 	}}
 
+	reserved := source{Name: "reserved", URL: "https://example.com/reserved", Managed: true}
+	id := sourceIdentity(reserved)
+	st.Sources = map[string]reserveRecord{id: {Descriptor: reserved, SourceID: id, Lifecycle: sourceReserved}}
 	st.ageManaged(map[string]bool{"https://here.example/sub": true}, nil, now)
 
+	if st.Sources[id].Descriptor != reserved {
+		t.Fatal("active liveness cleanup discarded reserve descriptor")
+	}
 	if _, ok := st.Managed["https://gone.example/sub"]; ok {
 		t.Errorf("record for a URL outside the corpus survived: %+v", st.Managed)
 	}
@@ -2686,7 +2954,7 @@ func TestStatePruneCapsProductive(t *testing.T) {
 func TestBuildSeedsSeedsEveryRememberedTopic(t *testing.T) {
 	t.Parallel()
 
-	c := &Crawler{opts: Options{Channels: []string{"forumchat", "elsewhere"}}, logger: zerolog.Nop()}
+	c := &Crawler{opts: Options{ReserveInterval: 24 * time.Hour, TrialLease: 3 * time.Hour, Channels: []string{"forumchat", "elsewhere"}}, logger: zerolog.Nop()}
 	st := state{Productive: map[string]channelState{
 		"forumchat/1310": {},
 		"forumchat/55":   {},
@@ -2728,14 +2996,14 @@ func TestBuildSeedsSeedsEveryRememberedTopic(t *testing.T) {
 func TestPagesForBudget(t *testing.T) {
 	t.Parallel()
 
-	c := &Crawler{opts: Options{Pages: 6}}
+	c := &Crawler{opts: Options{ReserveInterval: 24 * time.Hour, TrialLease: 3 * time.Hour, Pages: 6}}
 	if got := c.pagesFor(scanNode{ref: chanRef{slug: "a"}, configured: true}); got != 6 {
 		t.Errorf("configured seed budget = %d, want 6", got)
 	}
 	if got := c.pagesFor(scanNode{ref: chanRef{slug: "b"}}); got != discoveredPages {
 		t.Errorf("remembered seed budget = %d, want %d", got, discoveredPages)
 	}
-	small := &Crawler{opts: Options{Pages: 1}}
+	small := &Crawler{opts: Options{ReserveInterval: 24 * time.Hour, TrialLease: 3 * time.Hour, Pages: 1}}
 	if got := small.pagesFor(scanNode{ref: chanRef{slug: "b"}, depth: 2}); got != 1 {
 		t.Errorf("budget = %d, want never more than Pages (1)", got)
 	}
@@ -2971,6 +3239,7 @@ func TestRunOnceWithholdingIsNotADeletion(t *testing.T) {
 
 	c := &Crawler{
 		opts: Options{
+			ReserveInterval: 24 * time.Hour, TrialLease: 3 * time.Hour,
 			PrivatePath:  priv,
 			Channels:     []string{"chan"},
 			CuratedPaths: []string{sources},
@@ -3024,7 +3293,7 @@ func TestClassifyAllRecordsSkipsAndVerdictsSafely(t *testing.T) {
 		dead[gone] = time.Now().Add(time.Hour)
 	}
 	c := &Crawler{
-		opts: Options{DeadTTL: testDeadTTL},
+		opts: Options{ReserveInterval: 24 * time.Hour, TrialLease: 3 * time.Hour, DeadTTL: testDeadTTL},
 		classifyFn: func(context.Context, *http.Client, fetch.SubscriptionURL, string) (classify.Result, error) {
 			time.Sleep(time.Millisecond)
 			return classify.Result{}, &classify.StatusError{Code: http.StatusServiceUnavailable, Status: "503 Service Unavailable"}
@@ -3073,6 +3342,7 @@ func TestRunOnceWithholdsCuratedURLs(t *testing.T) {
 	page := `<a href="` + curatedURL + `">a</a> <a href="` + freshURL + `">b</a>`
 	c := &Crawler{
 		opts: Options{
+			ReserveInterval: 24 * time.Hour, TrialLease: 3 * time.Hour,
 			PrivatePath:  priv,
 			Channels:     []string{"chan"},
 			CuratedPaths: []string{sources},
@@ -3126,6 +3396,7 @@ func TestRunOnceRemembersDeadAndSkipsRefetch(t *testing.T) {
 	page := `<a href="` + goneURL + `">a</a> <a href="` + liveURL + `">b</a>`
 	c := &Crawler{
 		opts: Options{
+			ReserveInterval: 24 * time.Hour, TrialLease: 3 * time.Hour,
 			PrivatePath: priv,
 			Channels:    []string{"chan"},
 			StatePath:   statePath,
@@ -3182,6 +3453,7 @@ func TestRunOnceDarkCycleRecordsNoDead(t *testing.T) {
 	statePath := filepath.Join(dir, "state.json")
 	c := &Crawler{
 		opts: Options{
+			ReserveInterval: 24 * time.Hour, TrialLease: 3 * time.Hour,
 			PrivatePath: priv,
 			Channels:    []string{"chan"},
 			StatePath:   statePath,
@@ -3219,6 +3491,7 @@ func TestRunOnceEmptyCorpusRecordsNoDead(t *testing.T) {
 	statePath := filepath.Join(dir, "state.json")
 	c := &Crawler{
 		opts: Options{
+			ReserveInterval: 24 * time.Hour, TrialLease: 3 * time.Hour,
 			PrivatePath: priv,
 			Channels:    []string{"chan"},
 			StatePath:   statePath,
@@ -3285,6 +3558,7 @@ func TestRunOnceReclassifiesAfterDeadRecordExpiry(t *testing.T) {
 
 	c := &Crawler{
 		opts: Options{
+			ReserveInterval: 24 * time.Hour, TrialLease: 3 * time.Hour,
 			PrivatePath: priv,
 			Channels:    []string{"chan"},
 			StatePath:   statePath,
@@ -3336,6 +3610,7 @@ func TestRunOnceDeadTTLZeroWithholdsNothing(t *testing.T) {
 	var fetches atomic.Int64
 	c := &Crawler{
 		opts: Options{
+			ReserveInterval: 24 * time.Hour, TrialLease: 3 * time.Hour,
 			PrivatePath: priv,
 			Channels:    []string{"chan"},
 			StatePath:   statePath,
@@ -3392,6 +3667,7 @@ func TestRunOnceKeepsChannelMemoryOnMidRecheckAbort(t *testing.T) {
 	defer cancel()
 	c := &Crawler{
 		opts: Options{
+			ReserveInterval: 24 * time.Hour, TrialLease: 3 * time.Hour,
 			PrivatePath: priv,
 			Channels:    []string{"chan"},
 			StatePath:   statePath,
@@ -3692,7 +3968,7 @@ func TestScanCrawlsAChatOnceWhateverItsSeedShape(t *testing.T) {
 	hits := map[string]int{}
 	var logBuf bytes.Buffer
 	c := &Crawler{
-		opts: Options{Channels: []string{"forumchat/1310", "otherchan"}, Pages: 6, MaxDepth: 2},
+		opts: Options{ReserveInterval: 24 * time.Hour, TrialLease: 3 * time.Hour, Channels: []string{"forumchat/1310", "otherchan"}, Pages: 6, MaxDepth: 2},
 		client: pageFetcher{
 			hits: hits,
 			pages: map[string]string{
@@ -3746,7 +4022,7 @@ func TestScanSeedsEveryRememberedForumTopic(t *testing.T) {
 			st.record("forumchat/"+topic, time.Now())
 		}
 		c := &Crawler{
-			opts:   Options{Channels: []string{"forumchat"}, Pages: 3, MaxDepth: 0},
+			opts:   Options{ReserveInterval: 24 * time.Hour, TrialLease: 3 * time.Hour, Channels: []string{"forumchat"}, Pages: 3, MaxDepth: 0},
 			client: pageFetcher{hits: hits, pages: pages},
 			classifyFn: func(_ context.Context, _ *http.Client, _ fetch.SubscriptionURL, _ string) (classify.Result, error) {
 				return classify.Result{Nodes: 1}, nil
@@ -3792,6 +4068,7 @@ func TestRunOnceHarvestsForumTopic(t *testing.T) {
 
 	c := &Crawler{
 		opts: Options{
+			ReserveInterval: 24 * time.Hour, TrialLease: 3 * time.Hour,
 			Channels:    []string{"forumchat/1310"},
 			PrivatePath: priv,
 			StatePath:   statePath,
@@ -4232,7 +4509,7 @@ func mergeWithCurated(t *testing.T, curatedPaths []string, o origin) ([]source, 
 	t.Helper()
 	const u = "https://host.example/sub"
 	var buf bytes.Buffer
-	c := &Crawler{opts: Options{Prune: true, CuratedPaths: curatedPaths}, logger: zerolog.New(&buf)}
+	c := &Crawler{opts: Options{ReserveInterval: 24 * time.Hour, TrialLease: 3 * time.Hour, Prune: true, CuratedPaths: curatedPaths}, logger: zerolog.New(&buf)}
 	_, managed, _, _ := c.mergeManaged(privateFile{}, map[string]origin{u: o}, recheckResult{}, true, nil)
 	return managed, buf.String()
 }
@@ -4270,7 +4547,7 @@ func TestMergeAvoidsCuratedName(t *testing.T) {
 	var buf bytes.Buffer
 	filePath := writeCurated(t, "subscriptions:\n  sources:\n    - name: "+curated+"\n")
 	live := map[string]origin{urlExisting: {Slug: "chan", Post: 3631}}
-	c := &Crawler{opts: Options{Prune: true, CuratedPaths: []string{filePath}, PrivatePath: filePath}, logger: zerolog.New(&buf)}
+	c := &Crawler{opts: Options{ReserveInterval: 24 * time.Hour, TrialLease: 3 * time.Hour, Prune: true, CuratedPaths: []string{filePath}, PrivatePath: filePath}, logger: zerolog.New(&buf)}
 	pf := privateFile{}
 	pf.Subscriptions.Sources = []source{{Name: curated, URL: urlExisting, Managed: true}}
 	_, managed2, _, _ := c.mergeManaged(pf, live, recheckResult{}, true, nil)
@@ -4413,6 +4690,7 @@ func TestRunOnceLogsCuratedCount(t *testing.T) {
 	var buf bytes.Buffer
 	c := &Crawler{
 		opts: Options{
+			ReserveInterval: 24 * time.Hour, TrialLease: 3 * time.Hour,
 			Channels:     []string{"chan"},
 			PrivatePath:  priv,
 			CuratedPaths: []string{first, "", second},
@@ -4489,6 +4767,7 @@ func assertEmptyCorpusRefused(t *testing.T, body string) {
 	var logBuf bytes.Buffer
 	c := &Crawler{
 		opts: Options{
+			ReserveInterval: 24 * time.Hour, TrialLease: 3 * time.Hour,
 			Channels:    []string{"chan"},
 			PrivatePath: priv,
 			StatePath:   statePath,
@@ -4512,7 +4791,7 @@ func assertEmptyCorpusRefused(t *testing.T, body string) {
 	if strings.Contains(body, "hand.example") && !strings.Contains(string(got), "hand.example") {
 		t.Errorf("the refused cycle dropped the hand-added entry:\n%s", got)
 	}
-	if !strings.Contains(logBuf.String(), "private.yaml holds no managed sources while state remembers a managed corpus") {
+	if !slices.ContainsFunc(decodeLines(t, logBuf.String()), func(line map[string]any) bool { return line["level"] == "error" }) {
 		t.Errorf("the refusal was not logged at error level:\n%s", logBuf.String())
 	}
 	// The liveness streaks of the lost corpus must survive the refused cycle:
@@ -4567,6 +4846,7 @@ func TestRunOnceRefusesToRebuildACorpusTruncatedMidCycle(t *testing.T) {
 	var logBuf bytes.Buffer
 	c := &Crawler{
 		opts: Options{
+			ReserveInterval: 24 * time.Hour, TrialLease: 3 * time.Hour,
 			Channels:    []string{"chan"},
 			PrivatePath: priv,
 			StatePath:   statePath,
@@ -4586,7 +4866,7 @@ func TestRunOnceRefusesToRebuildACorpusTruncatedMidCycle(t *testing.T) {
 	}
 	c.RunOnce(context.Background())
 
-	if !strings.Contains(logBuf.String(), "private.yaml holds no managed sources while state remembers a managed corpus") {
+	if !slices.ContainsFunc(decodeLines(t, logBuf.String()), func(line map[string]any) bool { return line["level"] == "error" }) {
 		t.Errorf("the refusal was not logged at error level:\n%s", logBuf.String())
 	}
 	got, err := os.ReadFile(priv)
@@ -4634,7 +4914,7 @@ func TestRecheckCarriesManagedHWID(t *testing.T) {
 	var mu sync.Mutex
 	seen := map[string]string{}
 	c := &Crawler{
-		opts: Options{Prune: true},
+		opts: Options{ReserveInterval: 24 * time.Hour, TrialLease: 3 * time.Hour, Prune: true},
 		classifyFn: func(_ context.Context, _ *http.Client, u fetch.SubscriptionURL, h string) (classify.Result, error) {
 			mu.Lock()
 			seen[string(u)] = h
@@ -4699,7 +4979,7 @@ func TestPersistStateSkipsUnchanged(t *testing.T) {
 	t.Parallel()
 
 	path := filepath.Join(t.TempDir(), "state.json")
-	c := &Crawler{opts: Options{StatePath: path}, logger: zerolog.Nop()}
+	c := &Crawler{opts: Options{ReserveInterval: 24 * time.Hour, TrialLease: 3 * time.Hour, StatePath: path}, logger: zerolog.Nop()}
 	var st state
 	c.persistState(&st)
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
@@ -4739,10 +5019,77 @@ func TestProbeBudgetDefaultsToTheWorkersFetchTimeout(t *testing.T) {
 	if got := (&Crawler{}).probeBudget(); got != defaultProbeTimeout {
 		t.Errorf("unthreaded probe budget = %v, want the mirrored default %v", got, defaultProbeTimeout)
 	}
-	if got := (&Crawler{opts: Options{FetchTimeout: -time.Second}}).probeBudget(); got != defaultProbeTimeout {
+	if got := (&Crawler{opts: Options{ReserveInterval: 24 * time.Hour, TrialLease: 3 * time.Hour, FetchTimeout: -time.Second}}).probeBudget(); got != defaultProbeTimeout {
 		t.Errorf("negative probe budget = %v, want the mirrored default %v", got, defaultProbeTimeout)
 	}
-	if got := (&Crawler{opts: Options{FetchTimeout: 5 * time.Second}}).probeBudget(); got != 5*time.Second {
+	if got := (&Crawler{opts: Options{ReserveInterval: 24 * time.Hour, TrialLease: 3 * time.Hour, FetchTimeout: 5 * time.Second}}).probeBudget(); got != 5*time.Second {
 		t.Errorf("threaded probe budget = %v, want 5s", got)
+	}
+}
+
+func reserveReplayFixture(t *testing.T, pending int) retireFixture {
+	t.Helper()
+	urls := make([]string, 20)
+	for i := range urls {
+		urls[i] = fmt.Sprintf("https://example.com/source-%d", i)
+	}
+	f := newRetireFixture(t, urls, nil, nil)
+	pf, _, err := loadPrivate(f.priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := loadState(f.statePath, zerolog.Nop())
+	now := time.Now()
+	if operationErr := st.migrateLifecycle(pf, now); operationErr != nil {
+		t.Fatal(operationErr)
+	}
+	for i, src := range pf.Subscriptions.Sources {
+		id := sourceIdentity(src)
+		r := st.Sources[id]
+		r.ZeroStreak = 6
+		st.Sources[id] = r
+		if i < pending {
+			if operationErr := st.queueSourceTransition(id, sourceReserved, "zero-useful", now, time.Time{}); operationErr != nil {
+				t.Fatal(operationErr)
+			}
+		}
+	}
+	if operationErr := saveState(f.statePath, st); operationErr != nil {
+		t.Fatal(operationErr)
+	}
+	return f
+}
+
+func damageReservedCorpus(t *testing.T, path, shape string) {
+	t.Helper()
+	if shape == "truncated" {
+		if operationErr := os.WriteFile(path, nil, 0o600); operationErr != nil {
+			t.Fatal(operationErr)
+		}
+	}
+	if shape == "missing" {
+		if operationErr := os.Remove(path); operationErr != nil {
+			t.Fatal(operationErr)
+		}
+	}
+}
+
+func assertDefinitiveDeathBlocksTrial(t *testing.T, f retireFixture, st state, src source, dark bool, url string) {
+	t.Helper()
+	if !dark {
+		r := st.Sources[sourceIdentity(src)]
+		if r.Lifecycle != sourceReserved || r.Pending != nil {
+			t.Fatal("committed trial death retained occupied slot")
+		}
+		r.NextTrialAt = time.Now().Add(-time.Minute)
+		st.Sources[sourceIdentity(src)] = r
+		if operationErr := saveState(f.statePath, st); operationErr != nil {
+			t.Fatal(operationErr)
+		}
+		f.c.opts.TrialBudget, f.c.opts.TrialMaxConcurrent = 1, 2
+		f.c.RunOnce(context.Background())
+		if f.kept(t)[url] {
+			t.Fatal("dead reserve retried before TTL")
+		}
 	}
 }

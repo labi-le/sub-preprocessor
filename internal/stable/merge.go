@@ -1,6 +1,7 @@
 package stable
 
 import (
+	"maps"
 	"net/netip"
 	"slices"
 	"strconv"
@@ -15,8 +16,10 @@ import (
 // SourceBody is one source's contribution to a cycle: the nodes its preprocess
 // pass kept, still unannotated.
 type SourceBody struct {
-	Name  string
-	Nodes []preprocess.NodeResult
+	Name        string
+	Nodes       []preprocess.NodeResult
+	SourceIndex int
+	Evidence    preprocess.SourceEvidence
 }
 
 // Entry is a merged node, still unannotated: the tags are built once at
@@ -32,11 +35,12 @@ type Entry struct {
 	// bytes stay valid either way, but a retained view pins its whole 1 KiB
 	// block, so anything outliving the cycle — a DeadCache above all — must copy
 	// what it keeps.
-	Label   string
-	Raw     string
-	Addr    string
-	IP      netip.Addr
-	Country string
+	Label    string
+	Raw      string
+	Addr     string
+	IP       netip.Addr
+	Country  string
+	Verified bool
 }
 
 // Merge walks all sources in order, dedupes nodes by lowercased Server:Port
@@ -63,7 +67,74 @@ type Entry struct {
 // 2026-08-14 yielded 100 nodes on a local address, 24 of them loopback and 4 of
 // those on the shipped listener's own port. Dropping before the dedupe key is
 // interned leaves a real node on the same server:port still admittable.
-func Merge(bodies []SourceBody) []Entry {
+func Merge(bodies []SourceBody) MergeResult {
+	total, largest, hint := mergeCapacity(bodies)
+	seen := make(map[string]int, hint)
+	seenHint := hint
+	entries := make([]Entry, 0, hint)
+	sources := make([]preprocess.SourceEvidence, len(bodies))
+	membership := membershipBuilder{
+		selected: make([]selectedMembership, 0, largest),
+		edges:    make([]MembershipEdge, 0, min(total, mergeReserveBudget)),
+	}
+	var identity []byte
+	var scratch []byte  // reused lowercased server:port key builder
+	var labelBuf []byte // reused <source>-NNN label builder
+	var keys keyArena
+	processed := 0 // nodes walked in earlier sources
+	novel := 0     // entries the previous source added
+	prevNodes := 0 // nodes the previous source held
+	for sourcePosition, src := range bodies {
+		sources[sourcePosition] = src.Evidence
+		evidence := &sources[sourcePosition]
+		before := len(entries)
+		kept := 0
+		for _, node := range src.Nodes {
+			n, nextIdentity, parsed, identified := subscription.ParseConnectionIdentity(identity[:0], node.Raw)
+			identity = nextIdentity
+			if !parsed || subscription.PlaceholderNode(n.Raw, n.Server) {
+				mergeUnknown(evidence)
+				continue
+			}
+			// Dedupe key: lowercased server:port in the reused scratch buffer.
+			scratch = lowerServerPort(scratch, n.Server, n.Port)
+			// Membership test on the scratch bytes allocates nothing; the real
+			// string key is interned only when the node is actually kept.
+			if entry, dup := seen[string(scratch)]; dup {
+				membership.addDuplicate(entry, src.SourceIndex, node, entries[entry], identity, identified, evidence)
+				continue
+			}
+			labelBuf = labelBuf[:0]
+			labelBuf = append(labelBuf, src.Name...)
+			labelBuf = append(labelBuf, '-')
+			labelBuf = appendPad3(labelBuf, kept+1)
+			raw, label, relabeled := relabelNode(n, labelBuf, &keys)
+			if !relabeled {
+				mergeUnknown(evidence)
+				continue
+			}
+			if want := mergeGrowTarget(entries, total, processed, novel, prevNodes, len(src.Nodes)); want > 0 {
+				entries, seen, seenHint = growForMerge(entries, seen, seenHint, want)
+			}
+			// One arena view serves both the dedupe key and Entry.Addr; scratch
+			// is about to be overwritten by the next node.
+			key := keys.intern(scratch)
+			entry := len(entries)
+			seen[key] = entry
+			kept++
+			entries = append(entries, Entry{Label: label, Raw: raw, Addr: key, IP: node.IP, Verified: node.Verified})
+			membership.growSelected(total, processed, novel, prevNodes, len(src.Nodes))
+			membership.selectEntry(identity)
+			membership.addIdentified(entry, src.SourceIndex, node.Verified, identified, evidence)
+		}
+		processed += len(src.Nodes)
+		novel = len(entries) - before
+		prevNodes = len(src.Nodes)
+	}
+	return MergeResult{Entries: entries, Membership: Membership{Edges: membership.edges}, Sources: sources}
+}
+
+func mergeCapacity(bodies []SourceBody) (int, int, int) {
 	total, largest := 0, 0
 	for _, src := range bodies {
 		total += len(src.Nodes)
@@ -73,74 +144,36 @@ func Merge(bodies []SourceBody) []Entry {
 	if total <= mergeReserveBudget {
 		hint = total
 	}
-	seen := make(map[string]struct{}, hint)
-	seenHint := hint
-	entries := make([]Entry, 0, hint)
-	var scratch []byte  // reused lowercased server:port key builder
-	var labelBuf []byte // reused <source>-NNN label builder
-	// Reused parse input. Safe because relabelNode always returns a freshly
-	// built string, never a view into the line it was handed.
-	var lineBuf []byte
-	var keys keyArena
-	processed := 0 // nodes walked in earlier sources
-	novel := 0     // entries the previous source added
-	prevNodes := 0 // nodes the previous source held
-	for _, src := range bodies {
-		before := len(entries)
-		kept := 0
-		for _, node := range src.Nodes {
-			lineBuf = append(lineBuf[:0], node.Raw...)
-			n, ok := parseOne(lineBuf)
-			if !ok {
-				continue
-			}
-			if subscription.PlaceholderNode(n.Raw, n.Server) {
-				continue
-			}
-			// Dedupe key: lowercased server:port in the reused scratch buffer.
-			scratch = lowerServerPort(scratch, n.Server, n.Port)
-			// Membership test on the scratch bytes allocates nothing; the real
-			// string key is interned only when the node is actually kept.
-			if _, dup := seen[string(scratch)]; dup {
-				continue
-			}
-			labelBuf = labelBuf[:0]
-			labelBuf = append(labelBuf, src.Name...)
-			labelBuf = append(labelBuf, '-')
-			labelBuf = appendPad3(labelBuf, kept+1)
-			raw, label, relabeled := relabelNode(n, labelBuf, &keys)
-			if !relabeled {
-				continue
-			}
-			if want := mergeGrowTarget(entries, total, processed, novel, prevNodes, len(src.Nodes)); want > 0 {
-				entries, seen, seenHint = growForMerge(entries, seen, seenHint, want)
-			}
-			// One arena view serves both the dedupe key and Entry.Addr; scratch
-			// is about to be overwritten by the next node.
-			key := keys.intern(scratch)
-			seen[key] = struct{}{}
-			kept++
-			entries = append(entries, Entry{Label: label, Raw: raw, Addr: key, IP: node.IP})
-		}
-		processed += len(src.Nodes)
-		novel = len(entries) - before
-		prevNodes = len(src.Nodes)
-	}
-	return entries
+	return total, largest, hint
 }
 
-// mergeReserveBudget is the corpus size below which Merge reserves the whole
-// input in one shot. 4096 entries are 352 KiB at today's 88-byte Entry, and
-// under that a single reservation is cheaper than the copy the growth path
-// would make on a disjoint corpus; above it the reservation is what
-// duplicates make wasteful.
+func (m *membershipBuilder) growSelected(total, processed, novel, prevNodes, sourceNodes int) {
+	if want := mergeGrowTarget(m.selected, total, processed, novel, prevNodes, sourceNodes); want > 0 {
+		m.reserveSelected(want)
+	}
+}
+
+func (m *membershipBuilder) addDuplicate(entry, source int, node preprocess.NodeResult, selected Entry, identity []byte, identified bool, evidence *preprocess.SourceEvidence) {
+	matched := identified && m.matches(entry, identity) && selected.IP == node.IP
+	m.addIdentified(entry, source, node.Verified, matched, evidence)
+}
+
+func (m *membershipBuilder) addIdentified(entry, source int, verified, identified bool, evidence *preprocess.SourceEvidence) {
+	if identified {
+		m.add(entry, source, verified)
+	} else {
+		mergeUnknown(evidence)
+	}
+}
+
+// Reserving small corpora avoids growth copies without overallocating large mirrors.
 const mergeReserveBudget = 4096
 
 // mergeGrowTarget returns the capacity the entry slice should grow to, or 0
 // when it is not full or already covers the corpus. The projection is this
 // source's own node count, or the nodes still ahead at the novelty rate the
 // previous source showed once a source past the first has finished.
-func mergeGrowTarget(entries []Entry, total, processed, novel, prevNodes, srcNodes int) int {
+func mergeGrowTarget[T any](entries []T, total, processed, novel, prevNodes, srcNodes int) int {
 	if len(entries) != cap(entries) || len(entries) >= total {
 		return 0
 	}
@@ -163,16 +196,14 @@ func mergeGrowTarget(entries []Entry, total, processed, novel, prevNodes, srcNod
 // would allocate the whole series. The entries slice is grown by slices.Grow,
 // which copies the kept entries — the one cost this trades against reserving
 // the whole overlapping corpus up front.
-func growForMerge(entries []Entry, seen map[string]struct{}, seenHint, want int) ([]Entry, map[string]struct{}, int) {
+func growForMerge(entries []Entry, seen map[string]int, seenHint, want int) ([]Entry, map[string]int, int) {
 	if want <= len(entries) {
 		return entries, seen, seenHint
 	}
 	entries = slices.Grow(entries, want-len(entries))
 	if want > seenHint {
-		grown := make(map[string]struct{}, want)
-		for k := range seen {
-			grown[k] = struct{}{}
-		}
+		grown := make(map[string]int, want)
+		maps.Copy(grown, seen)
 		seen = grown
 		seenHint = want
 	}

@@ -21,6 +21,99 @@ import (
 	"domains.lst/sub-preprocessor/internal/metrics"
 )
 
+func TestDiscoverReservedURLNeverClassified(t *testing.T) {
+	for _, pending := range []bool{false, true} {
+		t.Run(strconv.FormatBool(pending), func(t *testing.T) {
+			src := source{Name: "held", URL: "https://reserved.example/sub", Managed: true}
+			id := sourceIdentity(src)
+			due, deadline := time.Now().Add(-time.Hour), time.Now().Add(time.Hour)
+			r := reserveRecord{SourceID: id, Descriptor: src, Lifecycle: sourceReserved, NextTrialAt: due, LeaseDeadline: deadline}
+			if pending {
+				r.Lifecycle = sourceTrial
+				r.Pending = &transitionIntent{WantPresent: false}
+			}
+			st := state{Sources: map[string]reserveRecord{id: r}}
+			c := &Crawler{opts: Options{Channels: []string{"channel"}, Pages: 1, DeadTTL: 0}, logger: zerolog.Nop(), client: pageFetcher{pages: map[string]string{"https://t.me/s/channel": `<a href="` + src.URL + `">subscription</a>`}}, classifyFn: func(context.Context, *http.Client, fetch.SubscriptionURL, string) (classify.Result, error) {
+				t.Error("reserved body classified")
+				return classify.Result{Nodes: 1}, nil
+			}}
+			live, _, dead := c.scan(context.Background(), &st, nil)
+			got := st.Sources[id]
+			if len(live) != 0 || len(dead) != 0 || len(st.Dead) != 0 || got.LastRediscoveredAt.IsZero() || got.Provenance != "channel" {
+				t.Fatalf("discovery changed eligibility: %+v", got)
+			}
+			st.recordRediscovery(src.URL, strings.Repeat("x", 1024), time.Now())
+			got = st.Sources[id]
+			if len(got.Provenance) > maxRediscoveryProvenance || !got.NextTrialAt.Equal(due) || !got.LeaseDeadline.Equal(deadline) || got.Lifecycle != r.Lifecycle || got.Pending != r.Pending {
+				t.Fatalf("rediscovery altered lifecycle: %+v", got)
+			}
+		})
+	}
+}
+
+func TestReservedHistoricalHWIDDoesNotExcludeActiveLiveness(t *testing.T) {
+	old := source{Name: "source", URL: "https://source.example/sub", HWID: "old", Managed: true}
+	current := old
+	current.HWID = "replacement"
+	st := state{Sources: map[string]reserveRecord{
+		sourceIdentity(old):     {Descriptor: old, Lifecycle: sourceReserved},
+		sourceIdentity(current): {Descriptor: current, Lifecycle: sourceActive},
+	}}
+	active := map[string]bool{current.URL: true}
+	excludeCurrentTrials(active, []source{current}, &st)
+	if !active[current.URL] {
+		t.Fatal("historical descriptor suppressed current liveness")
+	}
+	r := st.Sources[sourceIdentity(current)]
+	r.Lifecycle = sourceTrial
+	st.Sources[sourceIdentity(current)] = r
+	excludeCurrentTrials(active, []source{current}, &st)
+	if active[current.URL] {
+		t.Fatal("current trial entered legacy liveness")
+	}
+}
+
+func TestReservedURLFinalMintGuard(t *testing.T) {
+	src := source{Name: "held", URL: "https://reserved.example/sub", Managed: true}
+	id := sourceIdentity(src)
+	st := state{Sources: map[string]reserveRecord{id: {SourceID: id, Descriptor: src, Lifecycle: sourceReserved}}}
+	live := map[string]origin{src.URL: {Slug: "channel"}}
+	suppressReservedCandidates(&st, live, nil)
+	c := &Crawler{logger: zerolog.Nop()}
+	manual := src
+	manual.Managed = false
+	manual.Name = "manual"
+	var pf privateFile
+	pf.Subscriptions.Sources = []source{manual}
+	next, _, _, _ := c.mergeManaged(pf, live, recheckResult{}, false, map[string]struct{}{src.URL: {}})
+	if len(next) != 1 || next[0] != manual {
+		t.Fatalf("manual/curated source replaced: %+v", next)
+	}
+	next, _, _, _ = c.mergeManaged(privateFile{}, live, recheckResult{}, false, nil)
+	if len(next) != 0 {
+		t.Fatalf("reserved URL minted: %+v", next)
+	}
+	active := src
+	active.Name = "active"
+	live[src.URL] = origin{Slug: "channel"}
+	pf.Subscriptions.Sources = []source{active}
+	suppressReservedCandidates(&st, live, pf.Subscriptions.Sources)
+	next, _, _, _ = c.mergeManaged(pf, live, recheckResult{}, true, nil)
+	if len(next) != 1 || next[0] != active {
+		t.Fatalf("active same-URL source lost: %+v", next)
+	}
+	r := st.Sources[id]
+	r.Lifecycle = sourceTrial
+	st.Sources[id] = r
+	live[src.URL] = origin{Slug: "channel"}
+	suppressReservedCandidates(&st, live, nil)
+	pf.Subscriptions.Sources = []source{src}
+	next, _, _, _ = c.mergeManaged(pf, live, recheckResult{}, false, nil)
+	if len(next) != 1 || next[0] != src {
+		t.Fatalf("trial duplicated or changed: %+v", next)
+	}
+}
+
 const (
 	carveListURL   = "https://t.me/s/forumchat"
 	carveJoinCard  = `<html><body>a group listing carries no message and no cursor</body></html>`
@@ -561,7 +654,7 @@ func TestBareGroupListingFailureNotCounted(t *testing.T) {
 	}
 	before := metrics.Crawl.GroupEmpty.Load()
 	n := scanNode{ref: chanRef{slug: "deadgrp"}, depth: 1}
-	c.scanChannel(context.Background(), n, &state{}, nil, map[string]origin{}, nil, &cursorStats{}, newRejects(zerolog.Nop()), &ladder{})
+	c.scanChannel(context.Background(), n, &state{}, nil, nil, map[string]origin{}, nil, &cursorStats{}, newRejects(zerolog.Nop()), &ladder{})
 	if d := metrics.Crawl.GroupEmpty.Load() - before; d != 0 {
 		t.Errorf("group-empty counter moved %d for a failed listing fetch, want 0", d)
 	}

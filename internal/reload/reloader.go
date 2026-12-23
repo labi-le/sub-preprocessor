@@ -23,7 +23,7 @@ type Applier interface {
 	// changed only processor-owned settings needs. It takes the concrete
 	// processor because that is what the reloader rebuilt; stable.Filterer is
 	// the worker-side view of the same value.
-	UseProcessor(p *preprocess.Processor)
+	UseProcessor(p *preprocess.Processor, cfg config.Config) error
 }
 
 // Reloader rebuilds the processing pipeline from a config file on demand and
@@ -187,36 +187,7 @@ func (r *Reloader) Reload(ctx context.Context) {
 		config.FiltersChanged(r.currentCfg, newCfg) ||
 		config.ProberChanged(r.currentCfg, newCfg) ||
 		config.AnnotateChanged(r.currentCfg, newCfg)
-	applied := true
-	if r.ctl != nil {
-		if !subsAffected {
-			// Policy unchanged: swap only the processor, still as one
-			// generation, so a cycle can never pair the old deny-set with the
-			// new lookup.
-			r.ctl.UseProcessor(newProc)
-		} else if staged, applyErr := r.ctl.Apply(newCfg); applyErr != nil {
-			applied = false
-			r.logger.Error().Err(applyErr).
-				Msg("applying subscriptions config failed; stable worker keeps previous settings")
-			// The worker policy is not committed, but the rebuilt processor
-			// still reaches the worker: retaining it across a failed Apply is
-			// the documented tradeoff (see the Reloader doc), and the retry
-			// republishes the pair.
-			r.ctl.UseProcessor(newProc)
-		} else if !staged {
-			// Refused (no subscription sources): the worker keeps its previous
-			// generation. Publishing this config's processor would pair it with
-			// the older policy, so neither half is published and the config is
-			// not committed -- the next reload diffs against the policy that is
-			// actually running and retries the Apply.
-			applied = false
-		} else {
-			// Apply only swaps the checker's spec and pokes it; Run starts a
-			// cycle on the ticker alone, so the new settings are live from the
-			// NEXT scheduled cycle, not from this log line.
-			r.logger.Info().Msg("subscriptions config staged; the stable worker takes it up at its next scheduled cycle")
-		}
-	}
+	applied := r.applyWorker(newProc, newCfg, subsAffected)
 
 	r.currentProc = newProc
 	r.currentProcCfg = newCfg
@@ -230,4 +201,27 @@ func (r *Reloader) Reload(ctx context.Context) {
 	}
 	r.currentCfg = newCfg
 	r.logger.Info().Msg("config reloaded")
+}
+
+func (r *Reloader) applyWorker(proc *preprocess.Processor, cfg config.Config, subscriptionsAffected bool) bool {
+	if r.ctl == nil {
+		return true
+	}
+	if !subscriptionsAffected {
+		if err := r.ctl.UseProcessor(proc, cfg); err != nil {
+			r.logger.Error().Err(err).Msg("applying processor config failed; stable worker keeps previous settings")
+			return false
+		}
+		return true
+	}
+	staged, err := r.ctl.Apply(cfg)
+	if err != nil {
+		r.logger.Error().Err(err).Msg("applying subscriptions config failed; stable worker keeps previous settings")
+		return false
+	}
+	if !staged {
+		return false
+	}
+	r.logger.Info().Msg("subscriptions config staged; the stable worker takes it up at its next scheduled cycle")
+	return true
 }

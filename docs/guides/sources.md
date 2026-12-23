@@ -18,9 +18,9 @@ already-configured source did when the 52 were measured against the live 737-sou
 directory. Thirteen of those 17 were dropped 2026-09-10, leaving four, recorded in the
 last tracked revision of `config/sources.yaml` (the live file is a gitignored local
 copy) — endpoint novelty at salvage time did not survive to the
-published list, which is the only place it pays, the reading the crawler's probation now
-acts on for every managed source (`docs/guides/github.md`, probation — off
-`stable_source_published_nodes`, what reached the list).
+published list in that historical measurement. Current managed-source decisions
+use shared usefulness from `/source-outcomes`, not exclusive publication
+attribution; see [the reserve contract](github.md#shared-source-outcomes-and-reserve).
 The fifth finding is a 2026-09-10
 measurement off the service's own metrics, and the sixth a 2026-08-28 measurement against a
 panel enforcing an HWID device limit; neither is from that round, and both apply to any
@@ -97,8 +97,7 @@ deployment, whitelist-gated or not.
   samples over 1.5h backed dropping 16 redundant sources, and four more (`aetris bijandi
   flat447 prominbro`) were deliberately KEPT because they were redundant in some samples and
   unique in others. A single sample showing a source adds nothing shows only that.
-- **Zero published nodes across the whole retention window is evidence for removal — the
-  strength one sample never has, on a list that rotates hourly.** Measured 2026-09-10
+- **Historical curated-source audit using exclusive publication counts.** Measured 2026-09-10
   against Prometheus on the prod host (`http://127.0.0.1:3020`,
   `storage.tsdb.retention.time=15d`, job `sub-preprocessor`, scraped at 1/min), off the
   service's own per-source gauges
@@ -115,10 +114,10 @@ deployment, whitelist-gated or not.
   7-26 nodes a day while it worked. All forty went, taking the overlay from 87 entries to
   47, and thirteen of the seventeen salvaged 2026-08-26 on endpoint novelty were among them.
   The criterion is `published`, not liveness, because `stable_source_published_nodes` counts
-  the nodes a source contributed that reached the published list — summed across sources it
-  equals `stable_kept_nodes` (verified at one scrape: 111 and 111) — so a zero says the
-  published list does not change when the entry goes, whether because another entry already
-  carried the endpoint or because the endpoint never survives the probe. A node-level
+  the nodes attributed exclusively to a source in the published list. Summed across
+  sources it equals `stable_kept_nodes` (verified at one scrape: 111 and 111).
+  A zero describes that cycle's attribution, not the source's backup value or
+  the effect of removing it from future cycles. A node-level
   measurement the same day found both: all 87 URLs re-fetched on prod with the service's own
   URI parser ported to Python and validated per source against `stable_source_nodes_total`
   (62 of 87 counts exact, 84 of 84 comparable within the same band against the current
@@ -127,11 +126,11 @@ deployment, whitelist-gated or not.
   `kreemchek-26` 705 and `ndsphonemy-ru-arch` 919 whose nodes never passed the probe. Corpus
   context from the last cycle before the cut: 1185 configured sources of which 1128 fetched,
   91749 unique nodes merged out of 695842 endpoints counted per source pre-dedupe (a 7.6x
-  overlap), 111 published. The crawler's probation now applies the same
-  `stable_source_published_nodes` reading to every managed source
-  (`docs/guides/github.md`); this cut was that principle applied by hand to the curated
-  overlay, which the crawler cannot touch — curated names are protected from the mint and
-  their URLs from being mirrored — over 15 days rather than its 6 cycles.
+  overlap), 111 published. This was a historical curated-source audit, not the
+  current managed-source reserve rule. Exclusive publication zeros cannot prove
+  that a shared backup source is useless. The crawler now uses exact shared
+  connection evidence from `/source-outcomes`; curated names and URLs remain
+  protected from its writes.
 - **A panel with the HWID device limit on is FETCHABLE and publishes nothing, so gate 3 is
   the only one that can catch it.** Such a panel advertises `x-hwid-active: true`, and
   measured 2026-08-28 it answers a header-less fetch with **200** carrying a single
@@ -313,21 +312,43 @@ For GitHub the two diverged by two orders of magnitude: on production
 no other source produced exactly one of the 77 published nodes, against 76
 from the other 73 197 — GitHub-exclusive endpoints ~65x less likely to reach
 the published set (`docs/guides/github.md` records the full reading, the TCP
-gate that measurement refuted, and the probation that now withdraws any managed
-URL source publishing nothing for `CRAWL_PROBATION` consecutive published cycles). Nothing measured at mint time predicted survival,
+gate that measurement refuted and the current shared-outcome reserve contract).
+Nothing measured at mint time predicted survival,
 so the three gates above stay exactly as they are: this is a limit of the
 MARGINAL gate — it prices what a candidate ADDS, not whether it will SURVIVE —
-and the correction is post-mint withdrawal, not a new admission gate.
+and the correction is post-mint evaluation with recoverable reserve, not a new
+admission gate.
 
 GitHub-minted sources are not a second kind of managed entry. They join the
 same `live` map, carry `managed: true`, and are aged, retired and pruned by
 the same machinery as every other managed source — "Retiring a source" below
-applies to them verbatim, and probation (`docs/guides/github.md`) judges every
-managed URL source by `stable_source_published_nodes`. Only the naming and
+applies to them verbatim. Shared outcomes (`docs/guides/github.md`) judge every
+managed URL source by exact descriptor and connection identity, not by exclusive
+`stable_source_published_nodes` attribution. Only the naming and
 attribution differ from the Telegram shape the next section dissects: a GitHub
 mint is named `gh-<owner>-<repo>` (plus an ordinal when the stem is taken)
 rather than `<channel-slug>-<postid>`, with `feed: gh:<owner>/<repo>` instead
 of a channel slug.
+
+## Reserve and operator recovery
+
+Only managed URL descriptors participate. `active` sources are in the worker
+overlay; `reserved` descriptors remain in durable state outside it; `trial`
+sources return temporarily under an admission budget and lease. Shared useful
+evidence promotes a trial, conclusive zero returns it to reserve and lease
+expiry returns it even without usable outcomes. Missing/unknown evidence never
+becomes a zero. Outcome freshness is capped at 3 hours.
+
+The state journal and private overlay share an advisory writer lock at
+`<CRAWL_STATE>.lock`. Stop the crawler or acquire that lock before editing
+sources or state. Curated names/URLs and hand-added descriptors take precedence;
+the crawler must not overwrite them to complete a transition. Preserve coordinated
+backups before migration. Historical recovery requires a private manifest with
+reviewed full-URL evidence, every descriptor field (including explicit empty
+HWID when known) and an exact matching dead stamp. A name alone cannot recover
+lost subscription data. The complete
+[endpoint schema, manifest rules and staged rollout/rollback procedure](github.md#shared-source-outcomes-and-reserve)
+are in the GitHub guide because both discovery phases share this lifecycle.
 
 ## What a managed source entry means
 
@@ -700,26 +721,14 @@ under it were deleted.
   errors) and nodeless-2xx placeholder bodies never create a record: a WAF
   answering for a live payload and a panel whose death reads nodeless-2xx stay
   in the ordinary classify/recheck flow.
-- **An overlay emptied or vanished refuses the CYCLE, not the corpus.** At cycle
-  start `loadCycle` refuses to run when `private.yaml` holds no managed URL
-  source (`managedCount(pf) == 0` — a file holding only hand-added or inline
-  entries is as empty a corpus as a missing one) while the state file remembers
-  a managed corpus (`st.Managed` non-empty) — whether the file is MISSING or
-  present-but-empty, a truncation (`> private.yaml`, a failed external write):
-  rewriting either from that cycle's discoveries would silently replace the
-  whole harvested corpus and wipe the liveness streaks the state still holds,
-  since `ageManaged` deletes every record whose URL the cycle-start file no
-  longer carries. Only an empty corpus beside an empty memory — a genuine first
-  cycle — proceeds. The refusal logs at error and says what the remedies are:
-  restore the file, or delete the crawler state to rebuild the corpus from
-  scratch (`loadCycle`, `crawl.go:345-374`). The same content test re-runs at
-  the pre-merge re-read of the overlay: a cycle takes minutes to hours, the
-  file can change between the two loads, and an overlay emptied mid-cycle —
-  truncated by an editor save or failed external write landing in that window,
-  or deleted outright — must not be rebuilt from that cycle's discoveries
-  either, and refuses with the same error and the same remedies (`RunOnce`,
-  `crawl.go:441-446`). A vanished file reads as empty, so one content test
-  covers both shapes.
+- **An unexplained empty overlay stops the cycle.** State may legitimately hold
+  only reserved sources, with no active managed URL in `private.yaml`. But an
+  empty overlay while durable records still expect active or trial entries is
+  not a fresh corpus. Missing or malformed ownership files also stop lifecycle
+  commits. Stop the crawler and restore coordinated source/state backups;
+  never delete state to rebuild around the guard. Pending removal intents and
+  operator ownership supersession are reconciled before deciding whether an
+  empty managed corpus is explained.
 - **A triggered cycle runs on the schedule's terms, and never consumes the
   day's scheduled run.** `POST /crawl` runs under the schedule loop's own
   per-cycle budget when one is running — the trigger cannot start what the

@@ -2,18 +2,58 @@ package subscription
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"domains.lst/sub-preprocessor/internal/fetch"
 )
 
-// A source's hwid is the difference between real nodes and a panel's placeholder
-// answer, which arrives as a healthy 200 — so an hwid dropped here disables the
-// feature without booking an error anywhere, leaving that source's own
-// stable_source_published_nodes at 0 as the only sign. Load is the only hop
-// between FilterRequest.HWID and the outbound header, and fetchBytes is where it
-// lands. The fetchBytes swap is package-global, so this test may not call
-// t.Parallel.
+// The package-global fetch seam cannot be swapped by parallel tests.
+func TestLoadEvidencePreservesHWIDAndFetchError(t *testing.T) {
+	original := fetchBytes
+	t.Cleanup(func() { fetchBytes = original })
+	fetchErr := errors.New("fetch failed")
+	for _, tc := range []struct {
+		name  string
+		body  string
+		err   error
+		state DecodeState
+	}{
+		{"empty-200", "", nil, DecodeEmpty},
+		{"partial-original", `{"outbounds":[` + evidenceOutbound + `,{"protocol":"unsupported"}]}`, nil, DecodeIncomplete},
+		{"fetch-error", "", fetchErr, DecodeInvalid},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			fetchBytes = func(_ context.Context, rawURL fetch.SubscriptionURL, limit int64, fileType fetch.FileType, hwid string) ([]byte, error) {
+				calls++
+				if rawURL != "https://example.com/sub" || limit != MaxSubscriptionSize || fileType != fetch.FileTypeRaw || hwid != " exact HWID " {
+					t.Fatal("request settings changed")
+				}
+				return []byte(tc.body), tc.err
+			}
+			for _, load := range []func(context.Context, fetch.SubscriptionURL, string) ([]byte, DecodeEvidence, error){LoadWithEvidence, LoadForParsing} {
+				calls = 0
+				out, ev, err := load(t.Context(), "https://example.com/sub", " exact HWID ")
+				checkLoadedEvidence(t, out, ev, err, tc.err, tc.state, calls)
+			}
+		})
+	}
+}
+
+func checkLoadedEvidence(t *testing.T, out []byte, evidence DecodeEvidence, err, wantErr error, state DecodeState, calls int) {
+	t.Helper()
+	if !errors.Is(err, wantErr) || evidence.State != state || calls != 1 {
+		t.Fatalf("error=%v evidence=%+v calls=%d", err, evidence, calls)
+	}
+	if wantErr != nil && out != nil {
+		t.Fatal("failed fetch returned a body")
+	}
+	if state == DecodeIncomplete && evidence.Unknown < 1 {
+		t.Fatal("original conversion loss disappeared")
+	}
+}
+
 func TestLoadForwardsTheHWIDToFetch(t *testing.T) {
 	original := fetchBytes
 	t.Cleanup(func() { fetchBytes = original })

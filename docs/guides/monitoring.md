@@ -639,15 +639,45 @@ vendor the dashboard into the nixos repo.
   or a body over the subscription size cap (10 MiB), raises it with no token or network fault.
   Read it as a rate: a low steady value is candidate churn, a step change is the token, the
   network, or a GitHub outage. The last is the withdrawal counter (panel 33):
-  `stable_crawl_sources_withdrawn_total` counts managed sources probation actually withdrew
-  in that cycle — dropped from `private.yaml` and dead-stamped after `CRAWL_PROBATION`
-  consecutive published service cycles with zero `stable_source_published_nodes` (the model
-  and its fail-safe rule: `docs/guides/github.md`). One cycle withdraws at most
-  `max(2, population*25/100)` sources (a quarter, never fewer than two), longest-barren-first, warning when more
-  came due than the cap admits — so on a capped cycle the counter trails the verdict: the
-  deferred stay due with a streak that only grows and are counted in the cycles that
-  withdraw them, and the per-cycle warn log line carries the due-vs-withdrawn split. Read it
-  as a rate against the intake: a rise means the withdrawal path is working.
+  `stable_crawl_sources_withdrawn_total` remains the historical committed probation-withdrawal
+  counter. It is not renamed or reinterpreted as the current reserve population. Panel 33
+  keeps its rate query; use the lifecycle gauges below for present state. Old exclusive
+  published-node attribution is not evidence that a source contributes no useful connections.
+
+## Source reserve and shared evidence
+
+The **Source reserve and shared evidence** dashboard section separates crawler durability
+from worker evaluation. Select the crawler's scrape job with **Crawler**; the existing
+**Instance** selector still controls worker panels. Keep both metrics listeners private.
+
+- `stable_crawl_source_lifecycle_sources{state="active|reserved|trial"}` counts managed
+  URL sources from one atomic snapshot of durably loaded or committed lifecycle state.
+  `stable_crawl_source_transitions_pending` overlaps those states: a pending transition
+  does not create a fourth source. Proposals in dirty memory and failed loads publish
+  nothing; they do not replace the last durable snapshot with zeros.
+- `stable_crawl_source_state_timestamp_seconds` records when that durable state was
+  observed. Panel 42 plots its age, so a retained snapshot does not look freshly observed.
+  These gauges contain no source identity, URL, HWID or generation labels. Before any
+  durable observation they are absent, not zero. Replaying a snapshot replaces the same
+  counts; observation does not increment the historical withdrawal counter.
+- `stable_source_shared_useful_nodes{source,feed,owner}` gives each source credit for
+  useful connections it supplied, including shared connections. **Do not sum this as unique
+  output nodes.** Panel 44 shows individual source series. The existing exclusive
+  `Fetched / IP passed / Probe passed / Published` funnels and their queries are unchanged.
+- `stable_source_evidence_complete{source,feed,owner}` is 1 only when all descriptors
+  represented by the label tuple have complete evidence. A useful source can still have
+  completeness 0. `stable_source_outcome_state{source,feed,owner,state="unknown|useful|zero"}`
+  exports three one-hot rows per tuple; panel 46 draws only the row equal to 1. Unknown
+  must not be read as zero usefulness. Label-tuple collisions aggregate usefulness,
+  require completeness from every descriptor and prefer useful over unknown over zero.
+- `stable_source_outcome_completed_timestamp_seconds` dates the worker evaluation, not
+  the crawler observation or the last published payload. Panel 43 shows its age;
+  `stable_last_success_timestamp_seconds` retains its existing meaning. All worker outcome
+  gauges are absent while the outcome holder is invalid or uninitialized.
+
+The new panels leave missing data as **No data**, never fill it with zero, and do not
+connect gaps. Read state and completeness alongside evaluation age; an old useful result
+is not evidence of a fresh evaluation.
 
 ## Visual conventions
 

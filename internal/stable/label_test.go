@@ -199,7 +199,7 @@ func TestSourceOfLabelRoundTripsMergeOutput(t *testing.T) {
 		bodies = append(bodies, SourceBody{Name: name, Nodes: nodes})
 	}
 
-	entries := Merge(bodies)
+	entries := Merge(bodies).Entries
 	if len(entries) != host {
 		t.Fatalf("Merge kept %d of %d nodes; the fixture must not dedupe", len(entries), host)
 	}
@@ -472,7 +472,13 @@ func TestFilterMieruSurvivorEntersSubset(t *testing.T) {
 		Filters: []NodeFilter{&apiFilter{filterName: "test", check: check, logger: zerolog.Nop()}},
 	}, nil, nil, nil, nil, "", zerolog.Nop(), nil)
 
-	kept, reports, _ := c.filterAndMeasureEgress(context.Background(), c.spec.Load(), survivors, nil, nil)
+	entries := make([]Entry, len(survivors))
+	for i := range survivors {
+		entries[i] = survivors[i].Entry
+	}
+	evidence := newGateEvidence(entries)
+	evidence.expectFilters(len(c.spec.Load().Filters))
+	kept, reports, _ := c.filterAndMeasureEgress(context.Background(), c.spec.Load(), survivors, nil, nil, evidence)
 
 	if len(checked) != 2 {
 		t.Fatalf("check saw %v, want one proxy per survivor (the mieru node must reach the subset)", checked)
@@ -542,7 +548,13 @@ func TestFilterMieruDeadPortDoesNotVetoLivePort(t *testing.T) {
 		},
 	}, nil, nil, nil, nil, "", zerolog.Nop(), nil)
 
-	kept, reports, _ := c.filterAndMeasureEgress(context.Background(), c.spec.Load(), survivors, nil, nil)
+	entries := make([]Entry, len(survivors))
+	for i := range survivors {
+		entries[i] = survivors[i].Entry
+	}
+	evidence := newGateEvidence(entries)
+	evidence.expectFilters(len(c.spec.Load().Filters))
+	kept, reports, _ := c.filterAndMeasureEgress(context.Background(), c.spec.Load(), survivors, nil, nil, evidence)
 
 	if len(subset) != 2 || !strings.Contains(subset[len(subset)-1], deadPort) {
 		t.Fatalf("filter subset was %v, want both ports with the dead one last", subset)

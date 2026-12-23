@@ -25,7 +25,7 @@ type NodeFilter interface {
 	// geoblock store, which the filter writes itself through its own store
 	// field (see apiFilter) and which preprocess then honours on every later
 	// cycle, dropping the node before it is even merged.
-	apply(ctx context.Context, survivors []Survivor, proxies map[string][]mihomo.Proxy) (kept []Survivor, rep FilterReport)
+	apply(ctx context.Context, survivors []Survivor, proxies map[string][]mihomo.Proxy, evidence *gateEvidence) (kept []Survivor, rep FilterReport)
 }
 
 // geminiChecker is the through-node Gemini capability of a Prober.
@@ -113,9 +113,10 @@ type apiFilter struct {
 	logger          zerolog.Logger
 }
 
-func (f *apiFilter) apply(ctx context.Context, survivors []Survivor, proxies map[string][]mihomo.Proxy) ([]Survivor, FilterReport) {
+func (f *apiFilter) apply(ctx context.Context, survivors []Survivor, proxies map[string][]mihomo.Proxy, evidence *gateEvidence) ([]Survivor, FilterReport) {
 	rep := FilterReport{Name: f.filterName, In: len(survivors), Kept: len(survivors), Dropped: map[string]int{}}
 	if f.enabled != nil && !f.enabled() {
+		evidence.recordUnknown(survivors)
 		f.logger.Warn().Str("filter", f.filterName).Msg("filter configured but disabled; skipping")
 		return survivors, rep
 	}
@@ -123,6 +124,7 @@ func (f *apiFilter) apply(ctx context.Context, survivors []Survivor, proxies map
 	subset := filterSubset(survivors, proxies)
 	outcomes := f.check(ctx, subset)
 	if ctx.Err() != nil && !f.requireVerified {
+		evidence.recordUnknown(survivors)
 		// A cancelled check yields partial outcomes; don't record blocks or
 		// drop survivors based on them.
 		f.logger.Warn().Str("filter", f.filterName).Msg("filter cancelled; keeping survivors unchanged")
@@ -152,6 +154,7 @@ func (f *apiFilter) apply(ctx context.Context, survivors []Survivor, proxies map
 		failed += unverified
 	}
 	tripped := breakerTrips(failed, len(survivors))
+	recordAPIEvidence(ctx, survivors, proxies, outcomes, tripped, evidence)
 	if tripped && !f.requireVerified {
 		f.logger.Warn().Str("filter", f.filterName).Int("survivors", len(survivors)).
 			Int(dropBlocked, blocked).Int(dropUnreachable, unreachable).
@@ -182,6 +185,24 @@ func (f *apiFilter) apply(ctx context.Context, survivors []Survivor, proxies map
 		}
 	}
 	return kept, rep
+}
+
+func recordAPIEvidence(ctx context.Context, survivors []Survivor, proxies map[string][]mihomo.Proxy, outcomes map[string]APIOutcome, tripped bool, evidence *gateEvidence) {
+	for _, s := range survivors {
+		verdict := ConnectionUnknown
+		o, present := outcomes[s.Label]
+		if !tripped && ctx.Err() == nil && present && len(proxies[s.Label]) > 0 {
+			switch {
+			case o.Verified && o.Blocked:
+				verdict = ConnectionFailed
+			case !o.Blocked && !o.Reachable:
+				verdict = ConnectionFailed
+			case o.Verified && o.Reachable && !o.Blocked:
+				verdict = ConnectionPassed
+			}
+		}
+		evidence.record(s.Label, verdict)
+	}
 }
 
 func (f *apiFilter) keepOutcomes(ctx context.Context, survivors []Survivor, outcomes map[string]APIOutcome, trusted bool) []Survivor {
@@ -220,11 +241,12 @@ type bandwidthFilter struct {
 	logger  zerolog.Logger
 }
 
-func (f *bandwidthFilter) apply(ctx context.Context, survivors []Survivor, proxies map[string][]mihomo.Proxy) ([]Survivor, FilterReport) {
+func (f *bandwidthFilter) apply(ctx context.Context, survivors []Survivor, proxies map[string][]mihomo.Proxy, evidence *gateEvidence) ([]Survivor, FilterReport) {
 	rep := FilterReport{Name: bandwidthFilterName, In: len(survivors), Kept: len(survivors), Dropped: map[string]int{}}
 	subset := filterSubset(survivors, proxies)
 	outcomes := f.check(ctx, subset)
 	if ctx.Err() != nil {
+		evidence.recordUnknown(survivors)
 		f.logger.Warn().Str("filter", bandwidthFilterName).Msg("filter cancelled; keeping survivors unchanged")
 		return survivors, rep
 	}
@@ -246,6 +268,7 @@ func (f *bandwidthFilter) apply(ctx context.Context, survivors []Survivor, proxi
 		}
 	}
 	if breakerTrips(slow+unreachable, len(survivors)) {
+		evidence.recordUnknown(survivors)
 		f.logger.Warn().Str("filter", bandwidthFilterName).Int("survivors", len(survivors)).
 			Int(dropSlow, slow).Int(dropUnreachable, unreachable).
 			Int("threshold_pct", precheckBreakerPercent).
@@ -258,7 +281,15 @@ func (f *bandwidthFilter) apply(ctx context.Context, survivors []Survivor, proxi
 
 	kept := make([]Survivor, 0, len(survivors))
 	for _, s := range survivors {
-		o := outcomes[s.Label]
+		o, present := outcomes[s.Label]
+		verdict := ConnectionUnknown
+		if present && len(proxies[s.Label]) > 0 {
+			verdict = ConnectionPassed
+			if !o.Reachable || (f.minMbps > 0 && o.Mbps < f.minMbps) {
+				verdict = ConnectionFailed
+			}
+		}
+		evidence.record(s.Label, verdict)
 		switch {
 		case !o.Reachable:
 			// Never persisted: measure returns unreachable for a refused or
@@ -315,6 +346,7 @@ func buildNodeFilters(names []string, prober Prober, store Blocklist, logger zer
 			gc, ok := prober.(geminiChecker)
 			if !ok {
 				logger.Warn().Msg("gemini filter requested but prober lacks Gemini support; skipping")
+				filters = append(filters, unavailableFilter(n))
 				continue
 			}
 			// The only gate with an enabled() hook: its credential can go
@@ -331,6 +363,7 @@ func buildNodeFilters(names []string, prober Prober, store Blocklist, logger zer
 			cc, ok := prober.(claudeChecker)
 			if !ok {
 				logger.Warn().Msg("claude filter requested but prober lacks Claude support; skipping")
+				filters = append(filters, unavailableFilter(n))
 				continue
 			}
 			filters = append(filters, &apiFilter{
@@ -343,6 +376,7 @@ func buildNodeFilters(names []string, prober Prober, store Blocklist, logger zer
 			cg, ok := prober.(chatgptChecker)
 			if !ok {
 				logger.Warn().Msg("chatgpt filter requested but prober lacks ChatGPT support; skipping")
+				filters = append(filters, unavailableFilter(n))
 				continue
 			}
 			filters = append(filters, &apiFilter{
@@ -355,6 +389,7 @@ func buildNodeFilters(names []string, prober Prober, store Blocklist, logger zer
 			td, ok := prober.(tidalChecker)
 			if !ok {
 				logger.Warn().Msg("tidal filter requested but prober lacks Tidal support; skipping")
+				filters = append(filters, unavailableFilter(n))
 				continue
 			}
 			// No store on purpose: this gate's verdict is a bare status code,
@@ -376,6 +411,7 @@ func buildNodeFilters(names []string, prober Prober, store Blocklist, logger zer
 			dl, ok := prober.(deeplChecker)
 			if !ok {
 				logger.Warn().Msg("deepl filter requested but prober lacks DeepL support; skipping")
+				filters = append(filters, unavailableFilter(n))
 				continue
 			}
 			// A non-451 failure costs this cycle only; both transports must pass.
@@ -393,6 +429,13 @@ func buildNodeFilters(names []string, prober Prober, store Blocklist, logger zer
 	return filters
 }
 
+type unavailableFilter string
+
+func (f unavailableFilter) apply(_ context.Context, survivors []Survivor, _ map[string][]mihomo.Proxy, evidence *gateEvidence) ([]Survivor, FilterReport) {
+	evidence.recordUnknown(survivors)
+	return survivors, FilterReport{Name: string(f), In: len(survivors), Kept: len(survivors), Dropped: map[string]int{}}
+}
+
 // appendBandwidthFilter adds the speed filter when the prober can measure. It
 // takes and returns the slice so the capability check lives here rather than as
 // another branch inside buildNodeFilters' switch.
@@ -401,7 +444,7 @@ func appendBandwidthFilter(dst []NodeFilter, prober Prober, logger zerolog.Logge
 	if !ok {
 		logger.Warn().Msg("bandwidth filter requested but prober lacks bandwidth support; skipping")
 
-		return dst
+		return append(dst, unavailableFilter(bandwidthFilterName))
 	}
 
 	return append(dst, &bandwidthFilter{

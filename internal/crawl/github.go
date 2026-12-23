@@ -88,7 +88,8 @@ func (c *Crawler) scanGitHub(ctx context.Context, st *state, pf privateFile, liv
 	}
 	ctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
-	census := c.census(ctx, pf)
+	reserved := st.reservedURLs()
+	census := c.census(ctx, reserveCensusFile(pf, st, reserved))
 	if census == nil {
 		c.logger.Error().Msg("github phase: no endpoint census; refusing to accept anything rather than minting against no baseline")
 		metrics.Crawl.GitHubErrors.Add(1)
@@ -111,7 +112,14 @@ func (c *Crawler) scanGitHub(ctx context.Context, st *state, pf privateFile, liv
 		Census:     census,
 		Productive: st.githubRepos(),
 		Known:      ghKnown(pf, dead),
-		Cursor:     ghfind.Cursor{Code: st.GitHub.Code, Repo: st.GitHub.Repo},
+		Exclude: func(u, repo string) bool {
+			if _, held := reserved[u]; held {
+				st.recordRediscovery(u, ghFeedPrefix+repo, time.Now())
+				return true
+			}
+			return false
+		},
+		Cursor: ghfind.Cursor{Code: st.GitHub.Code, Repo: st.GitHub.Repo},
 	})
 	st.recordGitHubCursor(res.Cursor.Code, res.Cursor.Repo)
 	ghReport(res.Stats)
@@ -119,6 +127,28 @@ func (c *Crawler) scanGitHub(ctx context.Context, st *state, pf privateFile, liv
 		c.logger.Warn().Err(err).Msg("github phase ended early")
 	}
 	c.admitGitHub(st, live, res, room)
+}
+
+func reserveCensusFile(pf privateFile, st *state, reserved map[string]struct{}) privateFile {
+	var kept []source
+	for i, src := range pf.Subscriptions.Sources {
+		omit := false
+		if _, held := reserved[src.URL]; held && reserveEligible(src) {
+			r, tracked := st.Sources[sourceIdentity(src)]
+			omit = tracked && (r.Lifecycle == sourceReserved || (r.Pending != nil && !r.Pending.WantPresent))
+		}
+		if omit && kept == nil {
+			kept = make([]source, 0, len(pf.Subscriptions.Sources))
+			kept = append(kept, pf.Subscriptions.Sources[:i]...)
+		}
+		if !omit && kept != nil {
+			kept = append(kept, src)
+		}
+	}
+	if kept != nil {
+		pf.Subscriptions.Sources = kept
+	}
+	return pf
 }
 
 // githubBudget is how long this pass may run: half the cycle's remaining time,
@@ -145,9 +175,14 @@ func (c *Crawler) admitGitHub(st *state, live map[string]origin, res ghfind.Resu
 		file ghfind.File
 		repo string
 	}
+	reserved := st.reservedURLs()
 	picks := make([]pick, 0, room)
 	for _, repo := range res.Repos {
 		for _, f := range repo.Accepted {
+			if _, held := reserved[f.URL]; held {
+				st.recordRediscovery(f.URL, ghFeedPrefix+repo.Name, time.Now())
+				continue
+			}
 			picks = append(picks, pick{file: f, repo: repo.Name})
 		}
 	}

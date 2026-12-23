@@ -53,6 +53,7 @@ func startMetrics(ctx context.Context, addr string, m *metrics.Metrics, logger z
 	}
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", m.Handler())
+	mux.Handle("/source-outcomes", m.OutcomesHandler())
 	srv := &http.Server{
 		// The bound address, not the requested one: a ":0" or hostname addr
 		// resolves here, and the log line (and callers) should say where the
